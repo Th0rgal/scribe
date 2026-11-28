@@ -36,6 +36,14 @@ def resolve_orbrouter_key() -> Optional[str]:
             tok = Path(p).read_text(encoding="utf-8").strip()
             if tok:
                 return tok
+    for candidate in (
+        Path.home() / ".config" / "scribe" / "orbrouter_api_key",
+        Path.home() / ".config" / "orb" / "orbrouter_api_key",
+    ):
+        if candidate.is_file():
+            tok = candidate.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
     return None
 
 
