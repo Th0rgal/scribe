@@ -18,7 +18,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -529,8 +536,24 @@ private fun OrbVoiceApp(
                 )
             }
 
-            // Dynamic Island Camera-Hugging Live Recording Pill (inner screen punch-hole)
-            if (!isCoverScreen && recState.isRecording) {
+            // Dynamic Island Camera-Hugging Live Recording / Processing Pill (inner screen punch-hole)
+            AnimatedVisibility(
+                visible = !isCoverScreen && (recState.isRecording || recState.isProcessing),
+                enter = fadeIn(animationSpec = tween(180)) + scaleIn(
+                    initialScale = 0.72f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                ),
+                exit = fadeOut(animationSpec = tween(160)) + scaleOut(
+                    targetScale = 0.76f,
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                    animationSpec = tween(160)
+                ),
+                modifier = Modifier.align(Alignment.TopCenter)
+            ) {
                 DynamicIslandRecordingPill(
                     cutoutRect = cutoutRect,
                     screenBounds = screenBounds,
@@ -538,8 +561,7 @@ private fun OrbVoiceApp(
                     expanded = islandExpanded,
                     onToggleExpand = { islandExpanded = !islandExpanded },
                     onStop = ::toggleRecord,
-                    onShowStream = { activeTab = VoiceTab.LIVE; islandExpanded = false },
-                    modifier = Modifier.align(Alignment.TopCenter)
+                    onShowStream = { activeTab = VoiceTab.LIVE; islandExpanded = false }
                 )
             }
 
@@ -783,8 +805,16 @@ private fun DynamicIslandRecordingPill(
     val density = LocalDensity.current
     val speakerColors = LocalOrbPalette.current.speakerColors
     val activeIdx = recState.activeSpeakerIndex
-    val activeColor = activeIdx?.let { speakerColors[it % speakerColors.size] } ?: OrbRed
-    val activeLabel = activeIdx?.let { recState.speakerNames[it] ?: "S${it + 1}" } ?: "REC"
+    val activeColor = when {
+        recState.isProcessing -> OrbAmber
+        recState.isPaused -> OrbFgMuted
+        else -> activeIdx?.let { speakerColors[it % speakerColors.size] } ?: OrbRed
+    }
+    val activeLabel = when {
+        recState.isProcessing -> "Saving"
+        recState.isPaused -> "Paused"
+        else -> activeIdx?.let { recState.speakerNames[it] ?: "S${it + 1}" } ?: "REC"
+    }
 
     // Razr 60 Ultra screen is 408dp wide; status-bar icons occupy ~0..105dp (left) and ~305..408dp (right).
     // Keeping total island width at ~186dp (62 + 42 + 62 + 20 pad) centers it cleanly between the
@@ -801,7 +831,12 @@ private fun DynamicIslandRecordingPill(
             shape = RoundedCornerShape(22.dp),
             color = androidx.compose.ui.graphics.Color(0xFF000000),
             border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color.White.copy(alpha = 0.16f)),
-            modifier = Modifier.animateContentSize()
+            modifier = Modifier.animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -861,11 +896,13 @@ private fun DynamicIslandRecordingPill(
 
                 // Row 2: Extended-notification Murmure fluid 120 FPS waveform directly under the camera lens
                 MurmureFluidWaveform(
-                    barCount = 26,
+                    barCount = 28,
                     isProcessing = recState.isProcessing,
+                    isPaused = recState.isPaused,
+                    accentColor = activeColor,
                     modifier = Modifier
                         .width(islandContentWidth)
-                        .height(20.dp)
+                        .height(22.dp)
                         .padding(bottom = 7.dp)
                 )
 
@@ -1005,7 +1042,7 @@ private fun PhoneAndCoverBody(
     val topExtraPad by animateDpAsState(
         targetValue = when {
             isCoverScreen -> 8.dp
-            recState.isRecording -> 36.dp
+            recState.isRecording || recState.isProcessing -> 38.dp
             else -> 14.dp
         },
         label = "islandClearance"
@@ -1226,31 +1263,7 @@ private fun TopOrbBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (recState.isRecording) {
-                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(OrbRed))
-            }
             Text("Scribe", style = MaterialTheme.typography.titleMedium, color = OrbFgStrong)
-        }
-        if (recState.isRecording || recState.isProcessing) {
-            // Compact Dynamic Island-style centered voice pill in the title bar
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.82f))
-                    .border(
-                        1.dp,
-                        androidx.compose.ui.graphics.Color.White.copy(alpha = 0.14f),
-                        RoundedCornerShape(999.dp)
-                    )
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-            ) {
-                MurmureFluidWaveform(
-                    barCount = 14,
-                    isProcessing = recState.isProcessing,
-                    modifier = Modifier.width(76.dp).height(16.dp)
-                )
-            }
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1758,19 +1771,28 @@ private fun StatusChip(text: String, tint: androidx.compose.ui.graphics.Color) {
 private fun MurmureFluidWaveform(
     barCount: Int = 36,
     isProcessing: Boolean = false,
+    isPaused: Boolean = false,
+    accentColor: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.White,
     modifier: Modifier = Modifier
 ) {
     val targetLevels = remember(barCount) { FloatArray(barCount) }
     val displayLevels = remember(barCount) { FloatArray(barCount) }
     var frameNanos by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(barCount, isProcessing) {
+    LaunchedEffect(barCount, isProcessing, isPaused) {
         while (true) {
             withFrameNanos { now ->
-                if (!isProcessing) {
+                if (!isProcessing && !isPaused) {
                     VoiceRecorderService.copyWaveform(targetLevels)
                     for (i in 0 until barCount) {
-                        displayLevels[i] += (targetLevels[i] - displayLevels[i]) * 0.32f
+                        // Fast attack, smooth organic decay for snappy speech-to-text responsiveness
+                        val diff = targetLevels[i] - displayLevels[i]
+                        val factor = if (diff > 0f) 0.42f else 0.22f
+                        displayLevels[i] += diff * factor
+                    }
+                } else if (isPaused) {
+                    for (i in 0 until barCount) {
+                        displayLevels[i] *= 0.85f
                     }
                 }
                 frameNanos = now
@@ -1780,7 +1802,7 @@ private fun MurmureFluidWaveform(
 
     Canvas(modifier = modifier) {
         val t = frameNanos * 1e-9
-        val dotPx = 2.dp.toPx()
+        val dotPx = 2.2.dp.toPx()
         val gap = ((size.width - dotPx * barCount) / (barCount - 1).coerceAtLeast(1)).coerceAtLeast(1.5.dp.toPx())
         val totalW = barCount * dotPx + (barCount - 1) * gap
         val startX = ((size.width - totalW) / 2f).coerceAtLeast(0f)
@@ -1789,26 +1811,56 @@ private fun MurmureFluidWaveform(
 
         for (i in 0 until barCount) {
             val x = startX + i * (dotPx + gap)
-            if (isProcessing) {
-                // Murmure transcribing state: travelling sine-wave white dots
-                val wave = kotlin.math.sin(t * 7.0 - i * 0.35).toFloat().coerceAtLeast(0f)
-                val alpha = 0.22f + 0.78f * wave
-                drawRoundRect(
-                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = alpha),
-                    topLeft = Offset(x, midY - dotPx / 2f),
-                    size = Size(dotPx, dotPx),
-                    cornerRadius = CornerRadius(dotPx / 2f, dotPx / 2f)
-                )
-            } else {
-                val lvl = displayLevels[i].coerceIn(0f, 1f)
-                val h = (dotPx + lvl * (maxBarH - dotPx)).coerceIn(dotPx, maxBarH)
-                val alpha = (0.35f + 0.65f * lvl).coerceIn(0.35f, 1f)
-                drawRoundRect(
-                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = alpha),
-                    topLeft = Offset(x, midY - h / 2f),
-                    size = Size(dotPx, h),
-                    cornerRadius = CornerRadius(dotPx / 2f, dotPx / 2f)
-                )
+            val normPos = if (barCount > 1) (i.toFloat() / (barCount - 1)) * 2f - 1f else 0f
+            // Gentle bell-curve envelope so bars taper gracefully toward the Dynamic Island edges
+            val envelope = (1f - 0.42f * normPos * normPos).coerceIn(0.45f, 1f)
+
+            when {
+                isProcessing -> {
+                    // Travelling sine-wave pulse while finalizing / transcribing
+                    val wave = ((kotlin.math.sin(t * 7.5 - i * 0.38) + 1.0) * 0.5).toFloat()
+                    val h = dotPx + wave * (maxBarH * 0.45f) * envelope
+                    val alpha = 0.28f + 0.72f * wave
+                    drawRoundRect(
+                        color = androidx.compose.ui.graphics.Color.White.copy(alpha = alpha),
+                        topLeft = Offset(x, midY - h / 2f),
+                        size = Size(dotPx, h),
+                        cornerRadius = CornerRadius(dotPx / 2f, dotPx / 2f)
+                    )
+                }
+                isPaused -> {
+                    val breathe = ((kotlin.math.sin(t * 2.2 + i * 0.18) + 1.0) * 0.5).toFloat()
+                    val alpha = 0.18f + 0.18f * breathe
+                    drawRoundRect(
+                        color = androidx.compose.ui.graphics.Color.White.copy(alpha = alpha),
+                        topLeft = Offset(x, midY - dotPx / 2f),
+                        size = Size(dotPx, dotPx),
+                        cornerRadius = CornerRadius(dotPx / 2f, dotPx / 2f)
+                    )
+                }
+                else -> {
+                    val raw = displayLevels[i].coerceIn(0f, 1f)
+                    // Subtle idle shimmer + live audio amplitude shaped by bell envelope
+                    val idle = ((kotlin.math.sin(t * 3.4 + i * 0.42) + 1.0) * 0.5).toFloat() * 0.06f
+                    val lvl = (raw * envelope + idle).coerceIn(0f, 1f)
+                    val h = (dotPx + lvl * (maxBarH - dotPx)).coerceIn(dotPx, maxBarH)
+                    val alpha = (0.36f + 0.64f * lvl).coerceIn(0.36f, 1f)
+                    val barColor = if (raw > 0.35f) {
+                        androidx.compose.ui.graphics.lerp(
+                            androidx.compose.ui.graphics.Color.White,
+                            accentColor,
+                            ((raw - 0.35f) * 0.55f).coerceIn(0f, 0.38f)
+                        )
+                    } else {
+                        androidx.compose.ui.graphics.Color.White
+                    }
+                    drawRoundRect(
+                        color = barColor.copy(alpha = alpha),
+                        topLeft = Offset(x, midY - h / 2f),
+                        size = Size(dotPx, h),
+                        cornerRadius = CornerRadius(dotPx / 2f, dotPx / 2f)
+                    )
+                }
             }
         }
     }
