@@ -554,14 +554,26 @@ html, body, #root {
 }
 .mermaid-wrap svg { max-width: 100%; height: auto; }
 
-/* Scribe Copilot Drawer (Cmd+J) */
+/* Scribe Copilot Drawer (Cmd+K) */
+.copilot-resize-handle {
+  width: 5px;
+  cursor: col-resize;
+  background: transparent;
+  border-left: 1px solid var(--border);
+  transition: background 120ms ease;
+}
+.copilot-resize-handle:hover, .copilot-resize-handle.dragging {
+  background: rgba(134, 174, 228, 0.25);
+}
 .copilot-pane {
-  width: 340px;
-  min-width: 280px;
+  min-width: 260px;
+  max-width: 720px;
   display: flex;
   flex-direction: column;
-  background: var(--surface-card);
-  border-left: 1px solid var(--border);
+  background: rgba(18, 19, 19, 0.88);
+}
+[data-theme="light"] .copilot-pane {
+  background: rgba(246, 246, 244, 0.86);
 }
 .copilot-header {
   display: flex;

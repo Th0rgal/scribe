@@ -102,6 +102,8 @@ export function App() {
   const [mode, setMode] = createSignal<"preview" | "edit">("preview");
   const [sidebarOpen, setSidebarOpen] = createSignal(true);
   const [copilotOpen, setCopilotOpen] = createSignal(false);
+  const [copilotWidth, setCopilotWidth] = createSignal(360);
+  const [copilotResizing, setCopilotResizing] = createSignal(false);
   const [copilotMsgs, setCopilotMsgs] = createSignal<CopilotMsg[]>([]);
   const [copilotInput, setCopilotInput] = createSignal("");
   const [copilotBusy, setCopilotBusy] = createSignal(false);
@@ -710,7 +712,25 @@ export function App() {
       </main>
 
       <Show when={copilotOpen()}>
-        <aside class="copilot-pane">
+        <div
+          class={"copilot-resize-handle" + (copilotResizing() ? " dragging" : "")}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setCopilotResizing(true);
+            const onMove = (ev: MouseEvent) => {
+              const next = Math.max(260, Math.min(720, window.innerWidth - ev.clientX));
+              setCopilotWidth(next);
+            };
+            const onUp = () => {
+              setCopilotResizing(false);
+              window.removeEventListener("mousemove", onMove);
+              window.removeEventListener("mouseup", onUp);
+            };
+            window.addEventListener("mousemove", onMove);
+            window.addEventListener("mouseup", onUp);
+          }}
+        />
+        <aside class="copilot-pane" style={`width: ${copilotWidth()}px;`}>
           <div class="copilot-header">
             <span>Scribe Copilot · builtin/assistant</span>
             <div style="display:flex;gap:4px;">
