@@ -557,10 +557,10 @@ html, body, #root {
 /* Scribe Copilot Drawer (Cmd+K) */
 .copilot-resize-handle {
   position: relative;
-  width: 1px;
+  width: 0;
   flex-shrink: 0;
   cursor: col-resize;
-  background: var(--border);
+  z-index: 10;
 }
 .copilot-resize-handle::after {
   content: "";
@@ -571,8 +571,17 @@ html, body, #root {
   right: -3px;
   cursor: col-resize;
 }
-.copilot-resize-handle:hover, .copilot-resize-handle.dragging {
-  background: var(--blue);
+.copilot-resize-handle:hover::before,
+.copilot-resize-handle.dragging::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  background: var(--fg-muted);
+  opacity: 0.45;
+  pointer-events: none;
 }
 .copilot-pane {
   min-width: 260px;
@@ -580,6 +589,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   background: var(--surface);
+  border-left: 1px solid var(--border);
 }
 .copilot-header {
   display: flex;
