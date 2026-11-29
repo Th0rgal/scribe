@@ -128,12 +128,21 @@ export function App() {
   const [treeNodes, setTreeNodes] = createSignal<TreeNode[]>([]);
   const [expandedFolders, setExpandedFolders] = createSignal<Record<string, boolean>>({});
   const [activeFolder, setActiveFolder] = createSignal<string>("");
+  const [canvasView, setCanvasView] = createSignal<"note" | "file" | "new-note" | "new-recording" | "phone-live">("note");
   const [selectedFile, setSelectedFile] = createSignal<TreeNode | null>(null);
   const [selectedFileText, setSelectedFileText] = createSignal<string>("");
   const [imgZoom, setImgZoom] = createSignal(false);
   const [dragOverRail, setDragOverRail] = createSignal(false);
+  const [searchOpen, setSearchOpen] = createSignal(false);
+  const [searchQuery, setSearchQuery] = createSignal("");
+  const [searchIdx, setSearchIdx] = createSignal(0);
+  const [newNoteFolder, setNewNoteFolder] = createSignal("");
+  const [newNoteDraft, setNewNoteDraft] = createSignal("");
+  const [recFolder, setRecFolder] = createSignal("");
+  const [recSource, setRecSource] = createSignal<"desktop" | "phone">("desktop");
+  const [navHistory, setNavHistory] = createSignal<Array<{ kind: "note" | "file"; path: string }>>([]);
+  const [navIndex, setNavIndex] = createSignal(-1);
   const [query, setQuery] = createSignal("");
-  const [filterKind, setFilterKind] = createSignal<"all" | "notes" | "recordings" | "files">("all");
   const [currentPath, setCurrentPath] = createSignal<string | null>(null);
   const [currentIsVoice, setCurrentIsVoice] = createSignal(false);
   const [markdown, setMarkdown] = createSignal("");
@@ -175,6 +184,7 @@ export function App() {
   let saveTimer: number | undefined;
   let recTimer: number | undefined;
   let searchInputRef: HTMLInputElement | undefined;
+  let newNoteInputRef: HTMLTextAreaElement | undefined;
   let editorRef: HTMLTextAreaElement | undefined;
   let copilotInputRef: HTMLInputElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
@@ -202,26 +212,42 @@ export function App() {
     renderMermaidDiagrams();
   });
 
-  function filterTree(nodes: TreeNode[], k: "all" | "notes" | "recordings" | "files"): TreeNode[] {
-    const out: TreeNode[] = [];
+  function collectFolders(nodes: TreeNode[]): string[] {
+    const out: string[] = [];
     for (const n of nodes) {
       if (n.type === "folder") {
-        const kids = filterTree(n.children || [], k);
-        if (k === "all" || kids.length > 0) {
-          out.push({ ...n, children: kids });
-        }
-      } else if (n.type === "note") {
-        if (k === "all" || (k === "recordings" && n.is_voice) || (k === "notes" && !n.is_voice)) {
-          out.push(n);
-        }
-      } else if (n.type === "file") {
-        if (k === "all" || k === "files") {
-          out.push(n);
-        }
+        out.push(n.rel_path);
+        if (n.children) out.push(...collectFolders(n.children));
       }
     }
     return out;
   }
+
+  function flattenItems(nodes: TreeNode[]): TreeNode[] {
+    const out: TreeNode[] = [];
+    for (const n of nodes) {
+      if (n.type === "folder") {
+        if (n.children) out.push(...flattenItems(n.children));
+      } else {
+        out.push(n);
+      }
+    }
+    return out;
+  }
+
+  const allFolders = createMemo(() => collectFolders(treeNodes()));
+  const allItems = createMemo(() => flattenItems(treeNodes()));
+  const searchResults = createMemo(() => {
+    const q = searchQuery().trim().toLowerCase();
+    const items = allItems();
+    if (!q) return items.slice(0, 24);
+    return items
+      .filter((it) => {
+        const hay = `${it.title || ""} ${it.name} ${it.rel_path} ${it.preview || ""}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice(0, 30);
+  });
 
   function findFirstNote(nodes: TreeNode[]): TreeNode | null {
     for (const n of nodes) {
@@ -234,12 +260,87 @@ export function App() {
     return null;
   }
 
-  const filteredTree = createMemo(() => filterTree(treeNodes(), filterKind()));
+  const filteredTree = createMemo(() => treeNodes());
 
   const previewHtml = createMemo(() =>
     renderMarkdownWithKatex(viewingPhoneLive() ? phoneMarkdown() : markdown())
   );
   const detectedSpeakers = createMemo(() => (currentIsVoice() ? detectSpeakers(markdown()) : []));
+
+  function pushNav(kind: "note" | "file", path: string) {
+    const hist = navHistory().slice(0, navIndex() + 1);
+    const last = hist[hist.length - 1];
+    if (last && last.kind === kind && last.path === path) return;
+    hist.push({ kind, path });
+    setNavHistory(hist);
+    setNavIndex(hist.length - 1);
+  }
+
+  function navigateHistory(delta: -1 | 1) {
+    const nextIdx = navIndex() + delta;
+    const hist = navHistory();
+    if (nextIdx < 0 || nextIdx >= hist.length) return;
+    setNavIndex(nextIdx);
+    const entry = hist[nextIdx];
+    if (entry.kind === "note") {
+      openNote(entry.path, false);
+    } else {
+      const node = allItems().find((n) => n.rel_path === entry.path);
+      if (node) openFile(node, false);
+    }
+  }
+
+  function openSearchOverlay() {
+    setSearchOpen(true);
+    setSearchQuery("");
+    setSearchIdx(0);
+    requestAnimationFrame(() => searchInputRef?.focus());
+  }
+
+  function openNewNoteComposer(folder = activeFolder()) {
+    setViewingPhoneLive(false);
+    setSelectedFile(null);
+    setNewNoteFolder(folder);
+    setNewNoteDraft("");
+    setCanvasView("new-note");
+    requestAnimationFrame(() => newNoteInputRef?.focus());
+  }
+
+  function openNewRecordingStudio(folder = activeFolder()) {
+    setViewingPhoneLive(false);
+    setSelectedFile(null);
+    setRecFolder(folder);
+    setCanvasView("new-recording");
+  }
+
+  async function submitNewNoteComposer() {
+    const raw = newNoteDraft().trim();
+    const lines = raw.split(/\r?\n/);
+    const firstLine = (lines[0] || "").replace(/^#+\s*/, "").trim();
+    const title = firstLine || "Untitled Note";
+    const folder = newNoteFolder();
+    const res = await fetch("/api/notes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, folder }),
+    });
+    if (res.ok) {
+      const note = await res.json();
+      if (lines.length > 1) {
+        const body = `# ${title}\n\n${lines.slice(1).join("\n").trim()}\n`;
+        await fetch("/api/note", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rel_path: note.rel_path, markdown: body }),
+        });
+      }
+      if (folder) setExpandedFolders((prev) => ({ ...prev, [folder]: true }));
+      await fetchNotes();
+      await openNote(note.rel_path);
+      setMode("edit");
+      requestAnimationFrame(() => editorRef?.focus());
+    }
+  }
 
   function toggleMode() {
     const next = mode() === "preview" ? "edit" : "preview";
@@ -320,9 +421,10 @@ export function App() {
     setTimeout(pollPhoneLive, 350);
   }
 
-  async function openNote(relPath: string) {
+  async function openNote(relPath: string, recordHistory = true) {
     setViewingPhoneLive(false);
     setSelectedFile(null);
+    setCanvasView("note");
     const res = await fetch(`/api/note?path=${encodeURIComponent(relPath)}`);
     if (!res.ok) return;
     const note = await res.json();
@@ -333,15 +435,18 @@ export function App() {
     setRelabelSource(null);
     const parentDir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
     setActiveFolder(parentDir);
+    if (recordHistory) pushNav("note", note.rel_path);
   }
 
-  async function openFile(node: TreeNode) {
+  async function openFile(node: TreeNode, recordHistory = true) {
     setViewingPhoneLive(false);
     setSelectedFile(node);
+    setCanvasView("file");
     setImgZoom(false);
     setSelectedFileText("");
     const parentDir = node.rel_path.includes("/") ? node.rel_path.slice(0, node.rel_path.lastIndexOf("/")) : "";
     setActiveFolder(parentDir);
+    if (recordHistory) pushNav("file", node.rel_path);
     if (node.kind === "text") {
       try {
         const res = await fetch(`/api/file/${encodeFilePath(node.rel_path)}`);
@@ -499,7 +604,11 @@ export function App() {
       setIsTranscribing(true);
       setSyncText("↻ Transcribing & diarizing...");
       try {
-        const res = await fetch("/api/record/stop", { method: "POST", body: "{}" });
+        const res = await fetch("/api/record/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder: recFolder() }),
+        });
         if (res.ok) {
           const note = await res.json();
           await fetchNotes();
@@ -607,20 +716,24 @@ export function App() {
 
   onMount(() => {
     (window as unknown as Record<string, unknown>).__SCRIBE_SET_THEME__ = (t: "dark" | "light") => setTheme(t);
-    (window as unknown as Record<string, unknown>).__SCRIBE_NEW_NOTE__ = createNote;
+    (window as unknown as Record<string, unknown>).__SCRIBE_NEW_NOTE__ = () => openNewNoteComposer();
+    (window as unknown as Record<string, unknown>).__SCRIBE_NEW_RECORDING__ = () => openNewRecordingStudio();
     (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_MODE__ = toggleMode;
     (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_SIDEBAR__ = () => setSidebarOpen((v) => !v);
     (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_COPILOT__ = toggleCopilot;
-    (window as unknown as Record<string, unknown>).__SCRIBE_FOCUS_SEARCH__ = () => {
-      setSidebarOpen(true);
-      requestAnimationFrame(() => searchInputRef?.focus());
-    };
+    (window as unknown as Record<string, unknown>).__SCRIBE_OPEN_SEARCH__ = openSearchOverlay;
+    (window as unknown as Record<string, unknown>).__SCRIBE_FOCUS_SEARCH__ = openSearchOverlay;
     (window as unknown as Record<string, unknown>).__SCRIBE_FILTER__ = (q: string) => {
       setQuery(q);
       fetchNotes(q);
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && searchOpen()) {
+        e.preventDefault();
+        setSearchOpen(false);
+        return;
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key === "/") {
         e.preventDefault();
@@ -633,11 +746,16 @@ export function App() {
         toggleCopilot();
       } else if (mod && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setSidebarOpen(true);
-        requestAnimationFrame(() => searchInputRef?.focus());
+        openSearchOverlay();
       } else if (mod && e.key.toLowerCase() === "n") {
         e.preventDefault();
-        createNote();
+        openNewNoteComposer();
+      } else if (mod && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        openNewRecordingStudio();
+      } else if (mod && e.key.toLowerCase() === "i") {
+        e.preventDefault();
+        triggerImportPicker(activeFolder());
       }
     };
     const phoneTimer = window.setInterval(pollPhoneLive, 1000);
@@ -778,155 +896,180 @@ export function App() {
           }
         }}
       >
-        <div class="rail-header">
-          <span
-            class="rail-title"
-            style="cursor:pointer;"
-            title="Click to select root directory"
-            onClick={() => setActiveFolder("")}
-          >
-            Scribe
-          </span>
-          <div class="rail-actions">
-            <button class="icon-btn" onClick={() => createNote(activeFolder())} title="New Note (⌘N)">+</button>
-            <button class="icon-btn" onClick={() => createFolder(activeFolder())} title="New Folder / Subfolder">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-                <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
-                <path d="M8 7V10.5M6.25 8.75H9.75" />
+        <div class="orb-rail-topbar">
+          <div class="orb-rail-top-group">
+            <button class="orb-icon-btn" onClick={() => setSidebarOpen(false)} title="Hide Sidebar (⌘B)">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                <line x1="6" y1="2.5" x2="6" y2="13.5" />
               </svg>
             </button>
-            <button class="icon-btn" onClick={() => triggerImportPicker(activeFolder())} title="Import Image, PDF, or File">↑</button>
-            <button class="icon-btn" onClick={triggerSync} title="Two-Way Sync">↻</button>
-            <button class="icon-btn" onClick={() => setTheme(theme() === "dark" ? "light" : "dark")} title="Toggle Theme">◐</button>
+            <button class="orb-icon-btn" onClick={openSearchOverlay} title="Search (⌘⇧F)">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45">
+                <circle cx="7" cy="7" r="4.5" />
+                <line x1="10.4" y1="10.4" x2="13.8" y2="13.8" />
+              </svg>
+            </button>
+          </div>
+          <div class="orb-rail-top-group">
+            <button
+              class="orb-icon-btn"
+              disabled={navIndex() <= 0}
+              onClick={() => navigateHistory(-1)}
+              title="Back"
+            >
+              ←
+            </button>
+            <button
+              class="orb-icon-btn"
+              disabled={navIndex() >= navHistory().length - 1}
+              onClick={() => navigateHistory(1)}
+              title="Forward"
+            >
+              →
+            </button>
           </div>
         </div>
 
-        <div class="rail-search">
-          <input
-            ref={searchInputRef}
-            type="search"
-            placeholder="Search notes, folders & files..."
-            value={query()}
-            onInput={(e) => {
-              const v = e.currentTarget.value;
-              setQuery(v);
-              fetchNotes(v);
-            }}
-          />
-        </div>
-
-        <div class="rail-filters">
-          <button class={"filter-pill" + (filterKind() === "all" ? " active" : "")} onClick={() => setFilterKind("all")}>All</button>
-          <button class={"filter-pill" + (filterKind() === "notes" ? " active" : "")} onClick={() => setFilterKind("notes")}>Notes</button>
-          <button class={"filter-pill" + (filterKind() === "recordings" ? " active" : "")} onClick={() => setFilterKind("recordings")}>Audio</button>
-          <button class={"filter-pill" + (filterKind() === "files" ? " active" : "")} onClick={() => setFilterKind("files")}>Files</button>
-        </div>
-
-        <div class="note-list">
+        <nav class="orb-rail-nav">
+          <button
+            class={"orb-nav-row" + (canvasView() === "new-note" ? " active" : "")}
+            onClick={() => openNewNoteComposer(activeFolder())}
+          >
+            <span class="orb-nav-icon">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <path d="M11.5 2.5L13.5 4.5L5.5 12.5H3.5V10.5L11.5 2.5Z" />
+              </svg>
+            </span>
+            <span class="orb-nav-label">New Note</span>
+            <span class="orb-nav-kbd">⌘N</span>
+          </button>
+          <button
+            class={"orb-nav-row" + (canvasView() === "new-recording" || isRecording() ? " active" : "")}
+            onClick={() => openNewRecordingStudio(activeFolder())}
+          >
+            <span class={"orb-nav-icon" + (isRecording() ? " live-dot" : "")}>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <rect x="6" y="2" width="4" height="7" rx="2" />
+                <path d="M3.5 7.5C3.5 10 5.5 12 8 12C10.5 12 12.5 10 12.5 7.5" />
+                <line x1="8" y1="12" x2="8" y2="14.2" />
+              </svg>
+            </span>
+            <span class="orb-nav-label">
+              {isRecording() ? `Recording · ${formatTimer(recElapsed())}` : "New Recording"}
+            </span>
+            <span class="orb-nav-kbd">⌘R</span>
+          </button>
+          <button
+            class="orb-nav-row"
+            onClick={() => triggerImportPicker(activeFolder())}
+          >
+            <span class="orb-nav-icon">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <path d="M8 10.5V3M5 5.8L8 2.8L11 5.8" />
+                <path d="M2.5 10.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H12.5C13.05 13.5 13.5 13.05 13.5 12.5V10.5" />
+              </svg>
+            </span>
+            <span class="orb-nav-label">Import File</span>
+            <span class="orb-nav-kbd">⌘I</span>
+          </button>
           <Show when={phoneConnected()}>
-            <div
-              class={"note-item" + (viewingPhoneLive() ? " active" : "")}
+            <button
+              class={"orb-nav-row" + (viewingPhoneLive() ? " active" : "")}
               onClick={() => {
                 setViewingPhoneLive(true);
                 setSelectedFile(null);
+                setCanvasView("phone-live");
                 setMode("preview");
               }}
             >
-              <div class="note-item-title">
-                📱 Phone Live {phoneRecording() ? (phonePaused() ? "· Paused" : "· ● Live") : "· Connected"}
-              </div>
-              <div class="note-item-preview">{phoneStatus()}</div>
-              <div class="rec-toggles" style="margin-top: 6px;" onClick={(e) => e.stopPropagation()}>
-                <Show
-                  when={phoneRecording()}
-                  fallback={
-                    <button class="rec-toggle on" onClick={() => sendPhoneControl("start")}>● Start</button>
-                  }
-                >
-                  <button
-                    class="rec-toggle on"
-                    onClick={() => sendPhoneControl(phonePaused() ? "resume" : "pause")}
-                  >
-                    {phonePaused() ? "▶ Resume" : "❚❚ Pause"}
-                  </button>
-                  <button class="rec-toggle" onClick={() => sendPhoneControl("stop")}>■ Stop</button>
-                </Show>
-              </div>
-            </div>
+              <span class={"orb-nav-icon" + (phoneRecording() ? " live-dot" : "")}>●</span>
+              <span class="orb-nav-label">
+                Phone Live {phoneRecording() ? (phonePaused() ? "· Paused" : "· Live") : ""}
+              </span>
+            </button>
           </Show>
+        </nav>
+
+        <div class="orb-section-header">
+          <span
+            class="orb-section-title"
+            title="Click to select root directory"
+            onClick={() => setActiveFolder("")}
+          >
+            Notes
+          </span>
+          <button class="orb-icon-btn" onClick={() => createFolder("")} title="New Folder">+</button>
+        </div>
+
+        <div class="note-list">
           <TreeBranch nodes={filteredTree()} depth={0} />
         </div>
 
-        <div class="rec-bar">
-          <div class="rec-toggles">
-            <button
-              class={"rec-toggle" + (recMic() ? " on" : "")}
-              disabled={isRecording()}
-              onClick={() => setRecMic(!recMic())}
-              title="Toggle microphone capture"
-            >
-              {recMic() ? "🎙 Mic: On" : "🎙 Mic: Off"}
-            </button>
-            <button
-              class={"rec-toggle" + (recSys() ? " on" : "")}
-              disabled={isRecording()}
-              onClick={() => setRecSys(!recSys())}
-              title="Toggle PC / Google Meet audio capture"
-            >
-              {recSys() ? "🔊 PC Audio: On" : "🔊 PC Audio: Off"}
-            </button>
-          </div>
+        <div class="orb-rail-footer">
+          <button class="orb-footer-btn" onClick={triggerSync} title="Sync with Hindsight">
+            <span class="orb-footer-sync-dot">↻</span>
+            <span class="orb-footer-text">{syncText().replace(/^[●○↻]\s*/, "")}</span>
+          </button>
           <button
-            class={"rec-btn" + (isRecording() ? " recording" : "")}
-            disabled={isTranscribing() || (!recMic() && !recSys())}
-            onClick={toggleRecording}
+            class="orb-icon-btn"
+            onClick={() => setTheme(theme() === "dark" ? "light" : "dark")}
+            title="Toggle Theme"
           >
-            {isTranscribing()
-              ? "↻ Diarizing..."
-              : isRecording()
-                ? `■ Stop (${formatTimer(recElapsed())})`
-                : "● Record Audio"}
+            ◐
           </button>
         </div>
-
-        <div class="sync-footer">{syncText()}</div>
       </aside>
       </Show>
 
       <main class="canvas">
         <header class="canvas-bar">
-          <span class="note-path">{selectedFile()?.rel_path || currentPath() || "No file selected"}</span>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <Show when={!sidebarOpen()}>
+              <button class="orb-icon-btn" onClick={() => setSidebarOpen(true)} title="Show Sidebar (⌘B)">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35">
+                  <rect x="2" y="2.5" width="12" height="11" rx="2" />
+                  <line x1="6" y1="2.5" x2="6" y2="13.5" />
+                </svg>
+              </button>
+            </Show>
+            <span class="note-path">
+              {canvasView() === "new-note"
+                ? "New Note"
+                : canvasView() === "new-recording"
+                  ? isRecording() ? "Live Recording" : "New Recording"
+                  : canvasView() === "phone-live"
+                    ? "Phone Live"
+                    : selectedFile()?.rel_path || currentPath() || "No file selected"}
+            </span>
+          </div>
           <div class="mode-tabs">
-            <Show
-              when={selectedFile()}
-              fallback={
-                <>
-                  <button
-                    class={"mode-btn" + (copilotOpen() ? " active" : "")}
-                    onClick={toggleCopilot}
-                    title="Toggle Scribe Copilot (⌘K)"
-                  >
-                    Copilot
-                    <kbd class="kbd-hint">⌘K</kbd>
+            <Show when={canvasView() === "note" || canvasView() === "phone-live"}>
+              <button
+                class={"mode-btn" + (copilotOpen() ? " active" : "")}
+                onClick={toggleCopilot}
+                title="Toggle Scribe Copilot (⌘K)"
+              >
+                Copilot
+                <kbd class="kbd-hint">⌘K</kbd>
+              </button>
+              <button
+                class={"mode-btn" + (mode() === "edit" ? " active" : "")}
+                onClick={toggleMode}
+                title="Toggle rendered preview and editable Markdown (⌘/)"
+              >
+                {mode() === "preview" ? "Edit" : "Preview"}
+                <kbd class="kbd-hint">⌘/</kbd>
+              </button>
+              <Show when={canvasView() === "note" ? currentPath() : null}>
+                {(p) => (
+                  <button class="icon-btn danger" onClick={() => deleteNoteByPath(p())} title="Delete Note">
+                    Delete
                   </button>
-                  <button
-                    class={"mode-btn" + (mode() === "edit" ? " active" : "")}
-                    onClick={toggleMode}
-                    title="Toggle rendered preview and editable Markdown (⌘/)"
-                  >
-                    {mode() === "preview" ? "Edit" : "Preview"}
-                    <kbd class="kbd-hint">⌘/</kbd>
-                  </button>
-                  <Show when={currentPath()}>
-                    {(p) => (
-                      <button class="icon-btn danger" onClick={() => deleteNoteByPath(p())} title="Delete Note">
-                        Delete
-                      </button>
-                    )}
-                  </Show>
-                </>
-              }
-            >
+                )}
+              </Show>
+            </Show>
+            <Show when={canvasView() === "file" && selectedFile()}>
               {(f) => (
                 <>
                   <Show when={currentPath()}>
@@ -947,6 +1090,162 @@ export function App() {
           </div>
         </header>
 
+        <Show when={canvasView() === "new-note"}>
+          <section class="orb-composer-stage">
+            <div class="orb-composer-wrap">
+              <div class="orb-composer-meta">
+                <label class="orb-folder-select-wrap">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+                  </svg>
+                  <select
+                    class="orb-folder-select"
+                    value={newNoteFolder()}
+                    onChange={(e) => setNewNoteFolder(e.currentTarget.value)}
+                  >
+                    <option value="">~/Notes (Root)</option>
+                    <For each={allFolders()}>
+                      {(f) => <option value={f}>{f}</option>}
+                    </For>
+                  </select>
+                </label>
+                <button class="orb-meta-btn" onClick={() => createFolder(newNoteFolder())}>+ Folder</button>
+              </div>
+              <div class="orb-composer-card">
+                <textarea
+                  ref={newNoteInputRef}
+                  class="orb-composer-input"
+                  rows={3}
+                  placeholder="Note title or start writing... (⌘Enter to create)"
+                  value={newNoteDraft()}
+                  onInput={(e) => setNewNoteDraft(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      submitNewNoteComposer();
+                    }
+                  }}
+                />
+                <div class="orb-composer-footer">
+                  <span class="orb-composer-hint">Markdown · LaTeX · Mermaid</span>
+                  <button class="orb-primary-btn" onClick={submitNewNoteComposer}>Create Note</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </Show>
+
+        <Show when={canvasView() === "new-recording"}>
+          <section class="orb-composer-stage">
+            <Show
+              when={isRecording() || isTranscribing()}
+              fallback={
+                <div class="orb-composer-wrap">
+                  <div class="orb-composer-meta">
+                    <label class="orb-folder-select-wrap">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                        <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+                      </svg>
+                      <select
+                        class="orb-folder-select"
+                        value={recFolder()}
+                        onChange={(e) => setRecFolder(e.currentTarget.value)}
+                      >
+                        <option value="">~/Notes (Root)</option>
+                        <For each={allFolders()}>
+                          {(f) => <option value={f}>{f}</option>}
+                        </For>
+                      </select>
+                    </label>
+                    <button
+                      class={"orb-meta-btn" + (recSource() === "desktop" ? " active" : "")}
+                      onClick={() => setRecSource("desktop")}
+                    >
+                      Desktop
+                    </button>
+                    <Show when={phoneConnected()}>
+                      <button
+                        class={"orb-meta-btn" + (recSource() === "phone" ? " active" : "")}
+                        onClick={() => setRecSource("phone")}
+                      >
+                        Phone USB
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="orb-composer-card">
+                    <div class="rec-studio-inputs">
+                      <Show
+                        when={recSource() === "desktop"}
+                        fallback={
+                          <div class="rec-studio-desc">
+                            Record live on your USB-connected Razr with real-time streaming &amp; speaker diarization.
+                          </div>
+                        }
+                      >
+                        <button
+                          class={"rec-input-pill" + (recMic() ? " on" : "")}
+                          onClick={() => setRecMic(!recMic())}
+                        >
+                          <span class="rec-pill-dot" />
+                          Microphone
+                        </button>
+                        <button
+                          class={"rec-input-pill" + (recSys() ? " on" : "")}
+                          onClick={() => setRecSys(!recSys())}
+                        >
+                          <span class="rec-pill-dot" />
+                          PC Audio / Meet
+                        </button>
+                      </Show>
+                    </div>
+                    <div class="orb-composer-footer">
+                      <span class="orb-composer-hint">ElevenLabs Scribe · Auto-diarization</span>
+                      <button
+                        class="orb-record-btn"
+                        disabled={recSource() === "desktop" && !recMic() && !recSys()}
+                        onClick={() => {
+                          if (recSource() === "phone") {
+                            sendPhoneControl("start");
+                            setCanvasView("phone-live");
+                          } else {
+                            toggleRecording();
+                          }
+                        }}
+                      >
+                        ● Start Recording
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              }
+            >
+              <div class="live-rec-studio">
+                <div class="live-rec-badge">
+                  <span class={"live-rec-dot" + (isTranscribing() ? " amber" : "")} />
+                  <span>{isTranscribing() ? "Transcribing & diarizing…" : "Recording"}</span>
+                </div>
+                <div class="live-rec-timer">{formatTimer(recElapsed())}</div>
+                <div class="live-rec-wave" aria-hidden="true">
+                  <span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span /><span />
+                </div>
+                <div class="live-rec-chips">
+                  <Show when={recMic()}><span class="live-rec-chip">Mic</span></Show>
+                  <Show when={recSys()}><span class="live-rec-chip">PC Audio</span></Show>
+                  <Show when={recFolder()}><span class="live-rec-chip">{recFolder()}</span></Show>
+                </div>
+                <button
+                  class="orb-stop-btn"
+                  disabled={isTranscribing()}
+                  onClick={toggleRecording}
+                >
+                  {isTranscribing() ? "Processing…" : "■ Stop & Save"}
+                </button>
+              </div>
+            </Show>
+          </section>
+        </Show>
+
+        <Show when={canvasView() === "note" || canvasView() === "phone-live" || canvasView() === "file"}>
         <Show
           when={selectedFile()}
           fallback={
@@ -1075,6 +1374,7 @@ export function App() {
             </section>
           )}
         </Show>
+        </Show>
       </main>
 
       <Show when={copilotOpen()}>
@@ -1139,6 +1439,70 @@ export function App() {
             </button>
           </div>
         </aside>
+      </Show>
+
+      <Show when={searchOpen()}>
+        <div class="search-overlay-backdrop" onClick={() => setSearchOpen(false)}>
+          <div class="search-overlay-modal" onClick={(e) => e.stopPropagation()}>
+            <div class="search-overlay-input-row">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="7" cy="7" r="4.5" />
+                <line x1="10.4" y1="10.4" x2="13.8" y2="13.8" />
+              </svg>
+              <input
+                ref={searchInputRef}
+                type="text"
+                placeholder="Search notes, recordings, images, PDFs..."
+                value={searchQuery()}
+                onInput={(e) => {
+                  setSearchQuery(e.currentTarget.value);
+                  setSearchIdx(0);
+                }}
+                onKeyDown={(e) => {
+                  const list = searchResults();
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSearchIdx((i) => Math.min(i + 1, Math.max(0, list.length - 1)));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSearchIdx((i) => Math.max(0, i - 1));
+                  } else if (e.key === "Enter" && list[searchIdx()]) {
+                    e.preventDefault();
+                    const item = list[searchIdx()];
+                    setSearchOpen(false);
+                    if (item.type === "note") openNote(item.rel_path);
+                    else openFile(item);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSearchOpen(false);
+                  }
+                }}
+              />
+              <kbd class="kbd-hint">ESC</kbd>
+            </div>
+            <div class="search-overlay-list">
+              <Show when={searchResults().length === 0}>
+                <div class="vp-empty">No matching notes or files</div>
+              </Show>
+              <For each={searchResults()}>
+                {(item, idx) => (
+                  <button
+                    class={"search-overlay-item" + (idx() === searchIdx() ? " active" : "")}
+                    onMouseEnter={() => setSearchIdx(idx())}
+                    onClick={() => {
+                      setSearchOpen(false);
+                      if (item.type === "note") openNote(item.rel_path);
+                      else openFile(item);
+                    }}
+                  >
+                    <span class="search-overlay-title">{item.title || item.name}</span>
+                    <span class="search-overlay-path">{item.rel_path}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </div>
+        </div>
       </Show>
 
       <Show when={ctxMenu()}>

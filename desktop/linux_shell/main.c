@@ -18,17 +18,44 @@ typedef struct {
     char daemon_url[256];
 } ScribeShell;
 
+static void force_webview_redraw(ScribeShell *s) {
+    if (!s || !s->webview) return;
+    gtk_widget_queue_resize(s->webview);
+    gtk_widget_queue_draw(s->webview);
+    webkit_web_view_evaluate_javascript(
+        WEBKIT_WEB_VIEW(s->webview),
+        "window.dispatchEvent(new Event('resize'));",
+        -1, NULL, NULL, NULL, NULL, NULL
+    );
+}
+
+static gboolean on_window_redraw_trigger(GtkWidget *widget, GdkEvent *ev, gpointer ud) {
+    (void)widget;
+    (void)ev;
+    force_webview_redraw((ScribeShell *)ud);
+    return FALSE;
+}
+
+static void on_web_process_terminated(WebKitWebView *wv, WebKitWebProcessTerminationReason reason, gpointer ud) {
+    (void)reason;
+    ScribeShell *s = (ScribeShell *)ud;
+    webkit_web_view_load_uri(wv, s->daemon_url);
+}
+
 static gboolean on_key_press(GtkWidget *widget, GdkEventKey *ev, gpointer ud) {
     (void)widget;
     ScribeShell *s = (ScribeShell *)ud;
     if (!s->webview) return FALSE;
     gboolean mod = (ev->state & (GDK_CONTROL_MASK | GDK_META_MASK | GDK_SUPER_MASK)) != 0;
+    gboolean shift = (ev->state & GDK_SHIFT_MASK) != 0;
     if (!mod) return FALSE;
     const char *js = NULL;
     if (ev->keyval == GDK_KEY_n || ev->keyval == GDK_KEY_N) js = "window.__SCRIBE_NEW_NOTE__&&window.__SCRIBE_NEW_NOTE__();";
+    else if (ev->keyval == GDK_KEY_r || ev->keyval == GDK_KEY_R) js = "window.__SCRIBE_NEW_RECORDING__&&window.__SCRIBE_NEW_RECORDING__();";
     else if (ev->keyval == GDK_KEY_k || ev->keyval == GDK_KEY_K) js = "window.__SCRIBE_TOGGLE_COPILOT__&&window.__SCRIBE_TOGGLE_COPILOT__();";
     else if (ev->keyval == GDK_KEY_b || ev->keyval == GDK_KEY_B) js = "window.__SCRIBE_TOGGLE_SIDEBAR__&&window.__SCRIBE_TOGGLE_SIDEBAR__();";
-    else if (ev->keyval == GDK_KEY_f || ev->keyval == GDK_KEY_F) js = "window.__SCRIBE_FOCUS_SEARCH__&&window.__SCRIBE_FOCUS_SEARCH__();";
+    else if ((ev->keyval == GDK_KEY_f || ev->keyval == GDK_KEY_F) && shift) js = "window.__SCRIBE_OPEN_SEARCH__&&window.__SCRIBE_OPEN_SEARCH__();";
+    else if (ev->keyval == GDK_KEY_f || ev->keyval == GDK_KEY_F) js = "window.__SCRIBE_OPEN_SEARCH__&&window.__SCRIBE_OPEN_SEARCH__();";
     else if (ev->keyval == GDK_KEY_slash || ev->keyval == GDK_KEY_KP_Divide) js = "window.__SCRIBE_TOGGLE_MODE__&&window.__SCRIBE_TOGGLE_MODE__();";
     if (js) {
         webkit_web_view_evaluate_javascript(WEBKIT_WEB_VIEW(s->webview), js, -1, NULL, NULL, NULL, NULL, NULL);
@@ -79,6 +106,11 @@ int main(int argc, char **argv) {
 
     gtk_container_add(GTK_CONTAINER(s.win), s.webview);
     g_signal_connect(s.win, "key-press-event", G_CALLBACK(on_key_press), &s);
+    g_signal_connect(s.win, "focus-in-event", G_CALLBACK(on_window_redraw_trigger), &s);
+    g_signal_connect(s.win, "configure-event", G_CALLBACK(on_window_redraw_trigger), &s);
+    g_signal_connect(s.win, "map-event", G_CALLBACK(on_window_redraw_trigger), &s);
+    g_signal_connect(s.win, "window-state-event", G_CALLBACK(on_window_redraw_trigger), &s);
+    g_signal_connect(s.webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), &s);
     gtk_widget_show_all(s.win);
     gtk_main();
     return 0;

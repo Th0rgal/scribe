@@ -303,6 +303,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
 
             if parsed.path == "/api/record/stop":
                 try:
+                    folder = str(body.get("folder") or "").replace("\\", "/").strip("/")
                     slug, wav_path, duration, segments = recorder.stop()
                     title = f"Recording · {slug.replace('_', ' ')}"
                     lines = [
@@ -322,7 +323,12 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     else:
                         lines.append("_Audio recorded. Configure `ELEVENLABS_API_KEY` for automatic transcription & diarization._")
                     md = "\n".join(lines).strip() + "\n"
-                    note = store.write_note(f"{slug}.md", md)
+                    rel = f"{folder}/{slug}.md" if folder else f"{slug}.md"
+                    if folder and wav_path.is_file():
+                        dest_wav = store.safe_any_path(f"{folder}/{wav_path.name}")
+                        dest_wav.parent.mkdir(parents=True, exist_ok=True)
+                        wav_path.replace(dest_wav)
+                    note = store.write_note(rel, md)
                     threading.Thread(
                         target=_bg_sync,
                         args=(note["rel_path"], note["title"], note["markdown"], True),
