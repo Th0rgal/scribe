@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -493,9 +494,11 @@ class NoteStore:
         self.conn.commit()
         return self.read_note(rel)
 
-    def create_note(self, title: str = "Untitled Note") -> dict:
+    def create_note(self, title: str = "Untitled Note", folder: str = "") -> dict:
         slug = f"{time.strftime('%Y-%m-%d_%H-%M-%S')}.md"
-        return self.write_note(slug, f"# {title}\n\n")
+        clean_folder = folder.replace("\\", "/").strip("/")
+        rel = f"{clean_folder}/{slug}" if clean_folder else slug
+        return self.write_note(rel, f"# {title}\n\n")
 
     def delete_note(self, rel_path: str) -> None:
         p = self._safe_path(rel_path)
@@ -503,4 +506,155 @@ class NoteStore:
             p.unlink()
         self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
         self.conn.execute("DELETE FROM sync_state WHERE rel_path = ?", (rel_path,))
+        self.conn.commit()
+
+    def safe_any_path(self, rel_path: str) -> Path:
+        clean = rel_path.replace("\\", "/").lstrip("/")
+        if not clean or ".." in Path(clean).parts:
+            raise ValueError("Invalid path")
+        p = (self.notes_dir / clean).resolve()
+        if not str(p).startswith(str(self.notes_dir)):
+            raise ValueError("Path escapes notes directory")
+        return p
+
+    @staticmethod
+    def classify_file(path: Path) -> str:
+        ext = path.suffix.lower()
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".avif", ".bmp"):
+            return "image"
+        if ext == ".pdf":
+            return "pdf"
+        if ext in (".m4a", ".mp3", ".wav", ".ogg", ".flac", ".aac", ".opus"):
+            return "audio"
+        if ext in (".mp4", ".webm", ".mov", ".mkv"):
+            return "video"
+        if ext in (".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".c", ".h", ".sh", ".nix", ".tex", ".css", ".html", ".xml", ".log"):
+            return "text"
+        return "binary"
+
+    def list_tree(self, query: str = "") -> dict[str, Any]:
+        q = query.strip().lower()
+
+        def _walk(directory: Path) -> list[dict[str, Any]]:
+            folders: list[dict[str, Any]] = []
+            items: list[dict[str, Any]] = []
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
+                return []
+
+            md_stems = {
+                e.stem for e in entries
+                if e.is_file() and e.suffix.lower() == ".md" and not e.name.startswith(".")
+            }
+            audio_exts = {".m4a", ".mp3", ".wav", ".ogg", ".webm"}
+
+            for entry in entries:
+                if entry.name.startswith(".") or entry.name.endswith(".tmp"):
+                    continue
+                rel = entry.relative_to(self.notes_dir).as_posix()
+                if entry.is_dir():
+                    children = _walk(entry)
+                    if q and not children and q not in entry.name.lower():
+                        continue
+                    folders.append({
+                        "type": "folder",
+                        "name": entry.name,
+                        "rel_path": rel,
+                        "children": children,
+                    })
+                elif entry.is_file():
+                    ext = entry.suffix.lower()
+                    # Hide companion audio files that belong to a .md voice note in the same folder
+                    if ext in audio_exts and entry.stem in md_stems:
+                        continue
+                    stat = entry.stat()
+                    if ext == ".md":
+                        try:
+                            md = entry.read_text(encoding="utf-8")
+                        except OSError:
+                            continue
+                        title, preview = self._extract_title_and_preview(md, entry.stem)
+                        if q and q not in title.lower() and q not in md.lower() and q not in rel.lower():
+                            continue
+                        audio = self._find_audio(entry)
+                        items.append({
+                            "type": "note",
+                            "name": entry.name,
+                            "rel_path": rel,
+                            "title": title,
+                            "preview": preview,
+                            "updated_at": stat.st_mtime,
+                            "is_voice": audio is not None or "recorded_at:" in md[:300],
+                            "audio_rel_path": audio,
+                            "synced": self._is_synced(rel, md),
+                        })
+                    else:
+                        if q and q not in entry.name.lower() and q not in rel.lower():
+                            continue
+                        items.append({
+                            "type": "file",
+                            "name": entry.name,
+                            "rel_path": rel,
+                            "kind": self.classify_file(entry),
+                            "size": stat.st_size,
+                            "updated_at": stat.st_mtime,
+                        })
+
+            folders.sort(key=lambda f: f["name"].lower())
+            items.sort(key=lambda it: it["updated_at"], reverse=True)
+            return folders + items
+
+        return {
+            "root": str(self.notes_dir),
+            "nodes": _walk(self.notes_dir),
+        }
+
+    def create_folder(self, rel_path: str) -> dict[str, Any]:
+        p = self.safe_any_path(rel_path)
+        p.mkdir(parents=True, exist_ok=True)
+        return {"type": "folder", "name": p.name, "rel_path": p.relative_to(self.notes_dir).as_posix()}
+
+    def import_file(self, filename: str, data: bytes, folder: str = "") -> dict[str, Any]:
+        clean_name = Path(filename).name.strip() or f"file_{int(time.time())}"
+        clean_folder = folder.replace("\\", "/").strip("/")
+        target_dir = self.safe_any_path(clean_folder) if clean_folder else self.notes_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / clean_name
+        if dest.exists():
+            stem, suffix = dest.stem, dest.suffix
+            idx = 1
+            while dest.exists():
+                dest = target_dir / f"{stem}_{idx}{suffix}"
+                idx += 1
+        dest.write_bytes(data)
+        rel = dest.relative_to(self.notes_dir).as_posix()
+        stat = dest.stat()
+        return {
+            "type": "note" if dest.suffix.lower() == ".md" else "file",
+            "name": dest.name,
+            "rel_path": rel,
+            "kind": self.classify_file(dest),
+            "size": stat.st_size,
+            "updated_at": stat.st_mtime,
+        }
+
+    def rename_path(self, old_rel: str, new_rel: str) -> dict[str, Any]:
+        src = self.safe_any_path(old_rel)
+        dst = self.safe_any_path(new_rel)
+        if not src.exists():
+            raise FileNotFoundError(old_rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        src.rename(dst)
+        new_posix = dst.relative_to(self.notes_dir).as_posix()
+        return {"old_path": old_rel, "new_path": new_posix}
+
+    def delete_path(self, rel_path: str) -> None:
+        p = self.safe_any_path(rel_path)
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.is_file():
+            p.unlink()
+        self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
+        self.conn.execute("DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
         self.conn.commit()

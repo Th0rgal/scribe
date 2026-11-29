@@ -21,6 +21,35 @@ interface NoteMeta {
   synced: boolean;
 }
 
+type FileKind = "image" | "pdf" | "audio" | "video" | "text" | "binary";
+
+interface TreeNode {
+  type: "folder" | "note" | "file";
+  name: string;
+  rel_path: string;
+  children?: TreeNode[];
+  // note fields
+  title?: string;
+  preview?: string;
+  updated_at?: number;
+  is_voice?: boolean;
+  audio_rel_path?: string | null;
+  synced?: boolean;
+  // file fields
+  kind?: FileKind;
+  size?: number;
+}
+
+function encodeFilePath(relPath: string): string {
+  return relPath.split("/").map(encodeURIComponent).join("/");
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -51,6 +80,11 @@ function formatPlainMarkdown(chunk: string): string {
   html = html.replace(/```mermaid\n([\s\S]*?)```/g, (_, code) => `<div class="mermaid-wrap"><div class="mermaid">${code}</div></div>`);
   html = html.replace(/```[\w-]*\n([\s\S]*?)```/g, (_, code) => `<pre><code>${code}</code></pre>`);
   html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawUrl) => {
+    const u = rawUrl.trim();
+    const src = /^(https?:|data:|\/api\/)/.test(u) ? u : `/api/file/${encodeFilePath(u.replace(/^\.\//, ""))}`;
+    return `<img class="md-img" src="${src}" alt="${alt}" />`;
+  });
   html = html.replace(/^### (.+)$/gm, "<h3>$1</h3>");
   html = html.replace(/^## (.+)$/gm, "<h2>$1</h2>");
   html = html.replace(/^# (.+)$/gm, "<h1>$1</h1>");
@@ -91,9 +125,15 @@ function formatTimer(secs: number): string {
 }
 
 export function App() {
-  const [notes, setNotes] = createSignal<NoteMeta[]>([]);
+  const [treeNodes, setTreeNodes] = createSignal<TreeNode[]>([]);
+  const [expandedFolders, setExpandedFolders] = createSignal<Record<string, boolean>>({});
+  const [activeFolder, setActiveFolder] = createSignal<string>("");
+  const [selectedFile, setSelectedFile] = createSignal<TreeNode | null>(null);
+  const [selectedFileText, setSelectedFileText] = createSignal<string>("");
+  const [imgZoom, setImgZoom] = createSignal(false);
+  const [dragOverRail, setDragOverRail] = createSignal(false);
   const [query, setQuery] = createSignal("");
-  const [filterKind, setFilterKind] = createSignal<"all" | "notes" | "recordings">("all");
+  const [filterKind, setFilterKind] = createSignal<"all" | "notes" | "recordings" | "files">("all");
   const [currentPath, setCurrentPath] = createSignal<string | null>(null);
   const [currentIsVoice, setCurrentIsVoice] = createSignal(false);
   const [markdown, setMarkdown] = createSignal("");
@@ -125,8 +165,8 @@ export function App() {
   const [phoneMarkdown, setPhoneMarkdown] = createSignal("");
   const [viewingPhoneLive, setViewingPhoneLive] = createSignal(false);
 
-  // Right-click context menu for sidebar notes
-  const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number; path: string } | null>(null);
+  // Right-click context menu for sidebar folders, notes & files
+  const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number; node: TreeNode } | null>(null);
 
   // Quick speaker relabel for current recording
   const [relabelSource, setRelabelSource] = createSignal<string | null>(null);
@@ -137,6 +177,8 @@ export function App() {
   let searchInputRef: HTMLInputElement | undefined;
   let editorRef: HTMLTextAreaElement | undefined;
   let copilotInputRef: HTMLInputElement | undefined;
+  let fileInputRef: HTMLInputElement | undefined;
+  let importTargetFolder = "";
 
   createEffect(() => {
     const t = theme();
@@ -160,14 +202,39 @@ export function App() {
     renderMermaidDiagrams();
   });
 
-  const filteredNotes = createMemo(() => {
-    const k = filterKind();
-    return notes().filter((n) => {
-      if (k === "recordings") return n.is_voice;
-      if (k === "notes") return !n.is_voice;
-      return true;
-    });
-  });
+  function filterTree(nodes: TreeNode[], k: "all" | "notes" | "recordings" | "files"): TreeNode[] {
+    const out: TreeNode[] = [];
+    for (const n of nodes) {
+      if (n.type === "folder") {
+        const kids = filterTree(n.children || [], k);
+        if (k === "all" || kids.length > 0) {
+          out.push({ ...n, children: kids });
+        }
+      } else if (n.type === "note") {
+        if (k === "all" || (k === "recordings" && n.is_voice) || (k === "notes" && !n.is_voice)) {
+          out.push(n);
+        }
+      } else if (n.type === "file") {
+        if (k === "all" || k === "files") {
+          out.push(n);
+        }
+      }
+    }
+    return out;
+  }
+
+  function findFirstNote(nodes: TreeNode[]): TreeNode | null {
+    for (const n of nodes) {
+      if (n.type === "note") return n;
+      if (n.type === "folder" && n.children) {
+        const found = findFirstNote(n.children);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  const filteredTree = createMemo(() => filterTree(treeNodes(), filterKind()));
 
   const previewHtml = createMemo(() =>
     renderMarkdownWithKatex(viewingPhoneLive() ? phoneMarkdown() : markdown())
@@ -182,15 +249,21 @@ export function App() {
     }
   }
 
+  function toggleFolder(relPath: string) {
+    setExpandedFolders((prev) => ({ ...prev, [relPath]: !prev[relPath] }));
+    setActiveFolder(relPath);
+  }
+
   async function fetchNotes(q = query()) {
     try {
-      const res = await fetch(`/api/notes?q=${encodeURIComponent(q)}`);
+      const res = await fetch(`/api/tree?q=${encodeURIComponent(q)}`);
       if (!res.ok) return;
       const data = await res.json();
-      const list: NoteMeta[] = data.notes || [];
-      setNotes(list);
-      if (!currentPath() && list.length > 0) {
-        openNote(list[0].rel_path);
+      const nodes: TreeNode[] = data.nodes || [];
+      setTreeNodes(nodes);
+      if (!currentPath() && !selectedFile()) {
+        const first = findFirstNote(nodes);
+        if (first) openNote(first.rel_path);
       }
     } catch {
       // offline
@@ -249,6 +322,7 @@ export function App() {
 
   async function openNote(relPath: string) {
     setViewingPhoneLive(false);
+    setSelectedFile(null);
     const res = await fetch(`/api/note?path=${encodeURIComponent(relPath)}`);
     if (!res.ok) return;
     const note = await res.json();
@@ -257,6 +331,95 @@ export function App() {
     setMarkdown(note.markdown || "");
     setAudioPath(note.audio_rel_path || null);
     setRelabelSource(null);
+    const parentDir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
+    setActiveFolder(parentDir);
+  }
+
+  async function openFile(node: TreeNode) {
+    setViewingPhoneLive(false);
+    setSelectedFile(node);
+    setImgZoom(false);
+    setSelectedFileText("");
+    const parentDir = node.rel_path.includes("/") ? node.rel_path.slice(0, node.rel_path.lastIndexOf("/")) : "";
+    setActiveFolder(parentDir);
+    if (node.kind === "text") {
+      try {
+        const res = await fetch(`/api/file/${encodeFilePath(node.rel_path)}`);
+        if (res.ok) setSelectedFileText(await res.text());
+      } catch {
+        setSelectedFileText("(Failed to load file)");
+      }
+    }
+  }
+
+  async function createFolder(parentFolder = activeFolder()) {
+    const label = parentFolder ? `New subfolder in "${parentFolder}":` : "New folder name:";
+    const name = window.prompt(label);
+    if (!name || !name.trim()) return;
+    const clean = name.trim().replace(/^\/+|\/+$/g, "");
+    const rel = parentFolder ? `${parentFolder}/${clean}` : clean;
+    const res = await fetch("/api/folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rel_path: rel }),
+    });
+    if (res.ok) {
+      setExpandedFolders((prev) => ({ ...prev, ...(parentFolder ? { [parentFolder]: true } : {}), [rel]: true }));
+      setActiveFolder(rel);
+      await fetchNotes();
+    }
+  }
+
+  async function importFiles(files: FileList | File[], folder = activeFolder()) {
+    const arr = Array.from(files);
+    let lastNode: TreeNode | null = null;
+    for (const file of arr) {
+      const res = await fetch(
+        `/api/import?name=${encodeURIComponent(file.name)}&folder=${encodeURIComponent(folder)}`,
+        { method: "POST", body: file }
+      );
+      if (res.ok) {
+        lastNode = await res.json();
+      }
+    }
+    if (folder) {
+      setExpandedFolders((prev) => ({ ...prev, [folder]: true }));
+    }
+    await fetchNotes();
+    if (lastNode) {
+      if (lastNode.type === "note") await openNote(lastNode.rel_path);
+      else await openFile(lastNode);
+    }
+  }
+
+  function triggerImportPicker(folder = activeFolder()) {
+    importTargetFolder = folder;
+    fileInputRef?.click();
+  }
+
+  async function renameNode(node: TreeNode) {
+    const parent = node.rel_path.includes("/") ? node.rel_path.slice(0, node.rel_path.lastIndexOf("/")) : "";
+    const nextName = window.prompt(`Rename "${node.name}" to:`, node.name);
+    if (!nextName || !nextName.trim() || nextName.trim() === node.name) return;
+    const newRel = parent ? `${parent}/${nextName.trim()}` : nextName.trim();
+    const res = await fetch("/api/rename", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ old_path: node.rel_path, new_path: newRel }),
+    });
+    if (res.ok) {
+      if (currentPath() === node.rel_path) setCurrentPath(newRel);
+      if (selectedFile()?.rel_path === node.rel_path) setSelectedFile({ ...node, name: nextName.trim(), rel_path: newRel });
+      await fetchNotes();
+    }
+  }
+
+  function insertFileIntoNote(node: TreeNode) {
+    const url = `/api/file/${encodeFilePath(node.rel_path)}`;
+    const snippet = node.kind === "image" ? `\n![${node.name}](${url})\n` : `\n[${node.name}](${url})\n`;
+    setSelectedFile(null);
+    setMode("edit");
+    requestAnimationFrame(() => insertSnippet(snippet));
   }
 
   async function saveCurrent(md: string) {
@@ -274,14 +437,15 @@ export function App() {
     }
   }
 
-  async function createNote() {
+  async function createNote(folder = activeFolder()) {
     const res = await fetch("/api/notes", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Untitled Note" }),
+      body: JSON.stringify({ title: "Untitled Note", folder }),
     });
     if (res.ok) {
       const note = await res.json();
+      if (folder) setExpandedFolders((prev) => ({ ...prev, [folder]: true }));
       await fetchNotes();
       await openNote(note.rel_path);
       setMode("edit");
@@ -300,13 +464,17 @@ export function App() {
   }
 
   async function deleteNoteByPath(relPath: string) {
-    await fetch(`/api/note?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
-    if (currentPath() === relPath) {
+    await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
+    if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
       setCurrentPath(null);
       setCurrentIsVoice(false);
       setMarkdown("");
       setAudioPath(null);
     }
+    if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
+      setSelectedFile(null);
+    }
+    if (activeFolder() === relPath) setActiveFolder("");
     await fetchNotes();
   }
 
@@ -484,14 +652,150 @@ export function App() {
     pollPhoneLive();
   });
 
+  function fileBadge(kind?: FileKind): string {
+    switch (kind) {
+      case "image": return "IMG";
+      case "pdf": return "PDF";
+      case "audio": return "AUD";
+      case "video": return "VID";
+      case "text": return "TXT";
+      default: return "FILE";
+    }
+  }
+
+  function TreeBranch(props: { nodes: TreeNode[]; depth: number }) {
+    return (
+      <For each={props.nodes}>
+        {(node) => (
+          <Show
+            when={node.type === "folder"}
+            fallback={
+              <Show
+                when={node.type === "note"}
+                fallback={
+                  <div
+                    class={"tree-row file-row" + (selectedFile()?.rel_path === node.rel_path ? " active" : "")}
+                    style={`padding-left: ${10 + props.depth * 14}px;`}
+                    onClick={() => {
+                      setCtxMenu(null);
+                      openFile(node);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      setCtxMenu({ x: e.clientX, y: e.clientY, node });
+                    }}
+                  >
+                    <span class={`file-badge kind-${node.kind || "binary"}`}>{fileBadge(node.kind)}</span>
+                    <span class="tree-label">{node.name}</span>
+                  </div>
+                }
+              >
+                <div
+                  class={"tree-row note-row" + (!selectedFile() && node.rel_path === currentPath() ? " active" : "")}
+                  style={`padding-left: ${10 + props.depth * 14}px;`}
+                  onClick={() => {
+                    setCtxMenu(null);
+                    openNote(node.rel_path);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCtxMenu({ x: e.clientX, y: e.clientY, node });
+                  }}
+                >
+                  <div class="tree-note-head">
+                    <span class="tree-label">{node.title || node.name}</span>
+                    <Show when={node.is_voice}>
+                      <span class="file-badge kind-audio">REC</span>
+                    </Show>
+                  </div>
+                  <div class="tree-note-sub">
+                    <span class="tree-preview">{node.preview || "Empty note"}</span>
+                  </div>
+                </div>
+              </Show>
+            }
+          >
+            <div class="tree-folder-group">
+              <div
+                class={"tree-row folder-row" + (activeFolder() === node.rel_path ? " folder-active" : "")}
+                style={`padding-left: ${8 + props.depth * 14}px;`}
+                onClick={() => {
+                  setCtxMenu(null);
+                  toggleFolder(node.rel_path);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setCtxMenu({ x: e.clientX, y: e.clientY, node });
+                }}
+              >
+                <span class="tree-chevron">{expandedFolders()[node.rel_path] || query().trim() ? "▾" : "▸"}</span>
+                <span class="tree-folder-icon">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                    <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+                  </svg>
+                </span>
+                <span class="tree-label">{node.name}</span>
+                <span class="tree-count">{(node.children || []).length}</span>
+              </div>
+              <Show when={expandedFolders()[node.rel_path] || query().trim()}>
+                <TreeBranch nodes={node.children || []} depth={props.depth + 1} />
+              </Show>
+            </div>
+          </Show>
+        )}
+      </For>
+    );
+  }
+
   return (
-    <div class="scribe-shell">
+    <div class="scribe-shell" onClick={() => setCtxMenu(null)}>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style="display:none;"
+        onChange={(e) => {
+          const files = e.currentTarget.files;
+          if (files && files.length > 0) {
+            importFiles(files, importTargetFolder);
+          }
+          e.currentTarget.value = "";
+        }}
+      />
       <Show when={sidebarOpen()}>
-      <aside class="note-rail">
+      <aside
+        class={"note-rail" + (dragOverRail() ? " drag-over" : "")}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragOverRail(true);
+        }}
+        onDragLeave={() => setDragOverRail(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragOverRail(false);
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            importFiles(e.dataTransfer.files, activeFolder());
+          }
+        }}
+      >
         <div class="rail-header">
-          <span class="rail-title">Scribe</span>
+          <span
+            class="rail-title"
+            style="cursor:pointer;"
+            title="Click to select root directory"
+            onClick={() => setActiveFolder("")}
+          >
+            Scribe
+          </span>
           <div class="rail-actions">
-            <button class="icon-btn" onClick={createNote} title="New Note (⌘N)">+</button>
+            <button class="icon-btn" onClick={() => createNote(activeFolder())} title="New Note (⌘N)">+</button>
+            <button class="icon-btn" onClick={() => createFolder(activeFolder())} title="New Folder / Subfolder">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+                <path d="M8 7V10.5M6.25 8.75H9.75" />
+              </svg>
+            </button>
+            <button class="icon-btn" onClick={() => triggerImportPicker(activeFolder())} title="Import Image, PDF, or File">↑</button>
             <button class="icon-btn" onClick={triggerSync} title="Two-Way Sync">↻</button>
             <button class="icon-btn" onClick={() => setTheme(theme() === "dark" ? "light" : "dark")} title="Toggle Theme">◐</button>
           </div>
@@ -501,7 +805,7 @@ export function App() {
           <input
             ref={searchInputRef}
             type="search"
-            placeholder="Search notes & recordings..."
+            placeholder="Search notes, folders & files..."
             value={query()}
             onInput={(e) => {
               const v = e.currentTarget.value;
@@ -514,7 +818,8 @@ export function App() {
         <div class="rail-filters">
           <button class={"filter-pill" + (filterKind() === "all" ? " active" : "")} onClick={() => setFilterKind("all")}>All</button>
           <button class={"filter-pill" + (filterKind() === "notes" ? " active" : "")} onClick={() => setFilterKind("notes")}>Notes</button>
-          <button class={"filter-pill" + (filterKind() === "recordings" ? " active" : "")} onClick={() => setFilterKind("recordings")}>Recordings</button>
+          <button class={"filter-pill" + (filterKind() === "recordings" ? " active" : "")} onClick={() => setFilterKind("recordings")}>Audio</button>
+          <button class={"filter-pill" + (filterKind() === "files" ? " active" : "")} onClick={() => setFilterKind("files")}>Files</button>
         </div>
 
         <div class="note-list">
@@ -523,6 +828,7 @@ export function App() {
               class={"note-item" + (viewingPhoneLive() ? " active" : "")}
               onClick={() => {
                 setViewingPhoneLive(true);
+                setSelectedFile(null);
                 setMode("preview");
               }}
             >
@@ -548,30 +854,7 @@ export function App() {
               </div>
             </div>
           </Show>
-          <For each={filteredNotes()}>
-            {(n) => (
-              <div
-                class={"note-item" + (n.rel_path === currentPath() ? " active" : "")}
-                onClick={() => {
-                  setCtxMenu(null);
-                  openNote(n.rel_path);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setCtxMenu({ x: e.clientX, y: e.clientY, path: n.rel_path });
-                }}
-              >
-                <div class="note-item-title">{n.title}</div>
-                <div class="note-item-preview">{n.preview || "Empty note"}</div>
-                <div class="note-item-meta">
-                  <Show when={n.is_voice} fallback={<span class="dot-note">Note</span>}>
-                    <span class="dot-voice">Audio</span>
-                  </Show>
-                  <span class={n.synced ? "dot-synced" : ""}>{n.synced ? "· synced" : "· local"}</span>
-                </div>
-              </div>
-            )}
-          </For>
+          <TreeBranch nodes={filteredTree()} depth={0} />
         </div>
 
         <div class="rec-bar">
@@ -612,103 +895,186 @@ export function App() {
 
       <main class="canvas">
         <header class="canvas-bar">
-          <span class="note-path">{currentPath() || "No note selected"}</span>
+          <span class="note-path">{selectedFile()?.rel_path || currentPath() || "No file selected"}</span>
           <div class="mode-tabs">
-            <button
-              class={"mode-btn" + (copilotOpen() ? " active" : "")}
-              onClick={toggleCopilot}
-              title="Toggle Scribe Copilot (⌘K)"
+            <Show
+              when={selectedFile()}
+              fallback={
+                <>
+                  <button
+                    class={"mode-btn" + (copilotOpen() ? " active" : "")}
+                    onClick={toggleCopilot}
+                    title="Toggle Scribe Copilot (⌘K)"
+                  >
+                    Copilot
+                    <kbd class="kbd-hint">⌘K</kbd>
+                  </button>
+                  <button
+                    class={"mode-btn" + (mode() === "edit" ? " active" : "")}
+                    onClick={toggleMode}
+                    title="Toggle rendered preview and editable Markdown (⌘/)"
+                  >
+                    {mode() === "preview" ? "Edit" : "Preview"}
+                    <kbd class="kbd-hint">⌘/</kbd>
+                  </button>
+                  <Show when={currentPath()}>
+                    {(p) => (
+                      <button class="icon-btn danger" onClick={() => deleteNoteByPath(p())} title="Delete Note">
+                        Delete
+                      </button>
+                    )}
+                  </Show>
+                </>
+              }
             >
-              Copilot
-              <kbd class="kbd-hint">⌘K</kbd>
-            </button>
-            <button
-              class={"mode-btn" + (mode() === "edit" ? " active" : "")}
-              onClick={toggleMode}
-              title="Toggle rendered preview and editable Markdown (⌘/)"
-            >
-              {mode() === "preview" ? "Edit" : "Preview"}
-              <kbd class="kbd-hint">⌘/</kbd>
-            </button>
-            <Show when={currentPath()}>
-              {(p) => (
-                <button class="icon-btn danger" onClick={() => deleteNoteByPath(p())} title="Delete Note">
-                  Delete
-                </button>
+              {(f) => (
+                <>
+                  <Show when={currentPath()}>
+                    <button
+                      class="mode-btn"
+                      onClick={() => insertFileIntoNote(f())}
+                      title="Insert embed link into open note"
+                    >
+                      Insert in Note
+                    </button>
+                  </Show>
+                  <button class="icon-btn danger" onClick={() => deleteNoteByPath(f().rel_path)} title="Delete File">
+                    Delete
+                  </button>
+                </>
               )}
             </Show>
           </div>
         </header>
 
-        <Show when={audioPath() || detectedSpeakers().length > 0}>
-          <div class="recording-card">
-            <Show when={audioPath()}>
-              {(ap) => <audio controls src={`/api/audio/${encodeURIComponent(ap())}`} />}
-            </Show>
-            <Show when={detectedSpeakers().length > 0}>
-              <div class="speaker-row">
-                <span class="speaker-row-label">Speakers:</span>
-                <For each={detectedSpeakers()}>
-                  {(spk) => (
-                    <button
-                      class={"speaker-chip" + (relabelSource() === spk ? " active" : "")}
-                      onClick={() => {
-                        setRelabelSource(spk);
-                        setRelabelTarget(spk);
-                      }}
-                      title="Click to rename speaker in this recording"
-                    >
-                      {spk}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <Show when={relabelSource()}>
-              {(src) => (
-                <div class="relabel-bar">
-                  <span>Rename <strong>{src()}</strong> to:</span>
-                  <input
-                    type="text"
-                    value={relabelTarget()}
-                    onInput={(e) => setRelabelTarget(e.currentTarget.value)}
-                    onKeyDown={(e) => e.key === "Enter" && applySpeakerLabel()}
-                    placeholder="Speaker name..."
-                  />
-                  <button class="icon-btn primary" onClick={applySpeakerLabel}>Apply</button>
-                  <button class="icon-btn" onClick={() => setRelabelSource(null)}>Cancel</button>
+        <Show
+          when={selectedFile()}
+          fallback={
+            <>
+              <Show when={audioPath() || detectedSpeakers().length > 0}>
+                <div class="recording-card">
+                  <Show when={audioPath()}>
+                    {(ap) => <audio controls src={`/api/audio/${encodeFilePath(ap())}`} />}
+                  </Show>
+                  <Show when={detectedSpeakers().length > 0}>
+                    <div class="speaker-row">
+                      <span class="speaker-row-label">Speakers:</span>
+                      <For each={detectedSpeakers()}>
+                        {(spk) => (
+                          <button
+                            class={"speaker-chip" + (relabelSource() === spk ? " active" : "")}
+                            onClick={() => {
+                              setRelabelSource(spk);
+                              setRelabelTarget(spk);
+                            }}
+                            title="Click to rename speaker in this recording"
+                          >
+                            {spk}
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={relabelSource()}>
+                    {(src) => (
+                      <div class="relabel-bar">
+                        <span>Rename <strong>{src()}</strong> to:</span>
+                        <input
+                          type="text"
+                          value={relabelTarget()}
+                          onInput={(e) => setRelabelTarget(e.currentTarget.value)}
+                          onKeyDown={(e) => e.key === "Enter" && applySpeakerLabel()}
+                          placeholder="Speaker name..."
+                        />
+                        <button class="icon-btn primary" onClick={applySpeakerLabel}>Apply</button>
+                        <button class="icon-btn" onClick={() => setRelabelSource(null)}>Cancel</button>
+                      </div>
+                    )}
+                  </Show>
                 </div>
-              )}
-            </Show>
-          </div>
-        </Show>
+              </Show>
 
-        <Show when={mode() === "edit" && currentPath()}>
-          <div class="md-toolbar">
-            <button class="icon-btn" onClick={() => insertSnippet("# ")}>H1</button>
-            <button class="icon-btn" onClick={() => insertSnippet("## ")}>H2</button>
-            <button class="icon-btn" onClick={() => insertSnippet("**bold**")}>B</button>
-            <button class="icon-btn" onClick={() => insertSnippet("`code`")}>Code</button>
-            <button class="icon-btn" onClick={() => insertSnippet("$$\nE = mc^2\n$$\n")}>Math</button>
-            <button class="icon-btn" onClick={() => insertSnippet("```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n")}>Mermaid</button>
-          </div>
-        </Show>
+              <Show when={mode() === "edit" && currentPath()}>
+                <div class="md-toolbar">
+                  <button class="icon-btn" onClick={() => insertSnippet("# ")}>H1</button>
+                  <button class="icon-btn" onClick={() => insertSnippet("## ")}>H2</button>
+                  <button class="icon-btn" onClick={() => insertSnippet("**bold**")}>B</button>
+                  <button class="icon-btn" onClick={() => insertSnippet("`code`")}>Code</button>
+                  <button class="icon-btn" onClick={() => insertSnippet("$$\nE = mc^2\n$$\n")}>Math</button>
+                  <button class="icon-btn" onClick={() => insertSnippet("```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n")}>Mermaid</button>
+                </div>
+              </Show>
 
-        <section class={`workspace mode-${mode()}`}>
-          <textarea
-            ref={editorRef}
-            class="editor"
-            value={markdown()}
-            placeholder="Write in Markdown & LaTeX ($E = mc^2$)..."
-            onInput={(e) => {
-              const v = e.currentTarget.value;
-              setMarkdown(v);
-              clearTimeout(saveTimer);
-              saveTimer = window.setTimeout(() => saveCurrent(v), 450);
-            }}
-          />
-          <article class="preview" innerHTML={previewHtml()} />
-        </section>
+              <section class={`workspace mode-${mode()}`}>
+                <textarea
+                  ref={editorRef}
+                  class="editor"
+                  value={markdown()}
+                  placeholder="Write in Markdown & LaTeX ($E = mc^2$)..."
+                  onInput={(e) => {
+                    const v = e.currentTarget.value;
+                    setMarkdown(v);
+                    clearTimeout(saveTimer);
+                    saveTimer = window.setTimeout(() => saveCurrent(v), 450);
+                  }}
+                />
+                <article class="preview" innerHTML={previewHtml()} />
+              </section>
+            </>
+          }
+        >
+          {(f) => (
+            <section class="file-viewer">
+              <Show when={f().kind === "image"}>
+                <div class={"image-viewer-wrap" + (imgZoom() ? " zoomed" : "")} onClick={() => setImgZoom(!imgZoom())}>
+                  <img
+                    class="image-viewer"
+                    src={`/api/file/${encodeFilePath(f().rel_path)}`}
+                    alt={f().name}
+                  />
+                </div>
+              </Show>
+              <Show when={f().kind === "pdf"}>
+                <iframe
+                  class="pdf-viewer"
+                  src={`/api/file/${encodeFilePath(f().rel_path)}`}
+                  title={f().name}
+                />
+              </Show>
+              <Show when={f().kind === "video"}>
+                <div class="media-viewer-wrap">
+                  <video class="video-viewer" controls src={`/api/file/${encodeFilePath(f().rel_path)}`} />
+                </div>
+              </Show>
+              <Show when={f().kind === "audio"}>
+                <div class="media-viewer-wrap">
+                  <div class="file-card">
+                    <div class="file-card-name">{f().name}</div>
+                    <audio controls src={`/api/file/${encodeFilePath(f().rel_path)}`} />
+                  </div>
+                </div>
+              </Show>
+              <Show when={f().kind === "text"}>
+                <pre class="text-viewer">{selectedFileText()}</pre>
+              </Show>
+              <Show when={f().kind === "binary"}>
+                <div class="media-viewer-wrap">
+                  <div class="file-card">
+                    <div class="file-card-name">{f().name}</div>
+                    <div class="file-card-meta">{formatBytes(f().size || 0)}</div>
+                    <a
+                      class="mode-btn"
+                      href={`/api/file/${encodeFilePath(f().rel_path)}`}
+                      download={f().name}
+                    >
+                      Download
+                    </a>
+                  </div>
+                </div>
+              </Show>
+            </section>
+          )}
+        </Show>
       </main>
 
       <Show when={copilotOpen()}>
@@ -782,21 +1148,77 @@ export function App() {
             style={`left: ${m().x}px; top: ${m().y}px;`}
             onClick={(e) => e.stopPropagation()}
           >
+            <Show when={m().node.type === "folder"}>
+              <button
+                class="ctx-item"
+                onClick={() => {
+                  const dir = m().node.rel_path;
+                  setCtxMenu(null);
+                  createNote(dir);
+                }}
+              >
+                New Note here
+              </button>
+              <button
+                class="ctx-item"
+                onClick={() => {
+                  const dir = m().node.rel_path;
+                  setCtxMenu(null);
+                  createFolder(dir);
+                }}
+              >
+                New Subfolder
+              </button>
+              <button
+                class="ctx-item"
+                onClick={() => {
+                  const dir = m().node.rel_path;
+                  setCtxMenu(null);
+                  triggerImportPicker(dir);
+                }}
+              >
+                Import File here
+              </button>
+            </Show>
+            <Show when={m().node.type === "note"}>
+              <button
+                class="ctx-item"
+                onClick={async () => {
+                  const p = m().node.rel_path;
+                  setCtxMenu(null);
+                  await openNote(p);
+                  setMode("edit");
+                }}
+              >
+                Edit
+              </button>
+            </Show>
+            <Show when={m().node.type === "file" && currentPath()}>
+              <button
+                class="ctx-item"
+                onClick={() => {
+                  const node = m().node;
+                  setCtxMenu(null);
+                  insertFileIntoNote(node);
+                }}
+              >
+                Insert in Note
+              </button>
+            </Show>
             <button
               class="ctx-item"
-              onClick={async () => {
-                const p = m().path;
+              onClick={() => {
+                const node = m().node;
                 setCtxMenu(null);
-                await openNote(p);
-                setMode("edit");
+                renameNode(node);
               }}
             >
-              Edit
+              Rename
             </button>
             <button
               class="ctx-item danger"
               onClick={async () => {
-                const p = m().path;
+                const p = m().node.rel_path;
                 setCtxMenu(null);
                 await deleteNoteByPath(p);
               }}

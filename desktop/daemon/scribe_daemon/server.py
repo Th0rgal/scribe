@@ -57,6 +57,10 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 q = (qs.get("q") or [""])[0]
                 self._send_json({"notes": store.list_notes(q)})
                 return
+            if path == "/api/tree":
+                q = (qs.get("q") or [""])[0]
+                self._send_json(store.list_tree(q))
+                return
             if path == "/api/note":
                 rel = (qs.get("path") or [""])[0]
                 try:
@@ -93,16 +97,28 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     except Exception:
                         self._send_json({"connected": False})
                 return
-            if path.startswith("/api/audio/"):
-                rel = unquote(path[len("/api/audio/"):])
-                target = (store.notes_dir / rel).resolve()
-                if not str(target).startswith(str(store.notes_dir)) or not target.is_file():
+            if path.startswith("/api/audio/") or path.startswith("/api/file/"):
+                prefix = "/api/audio/" if path.startswith("/api/audio/") else "/api/file/"
+                rel = unquote(path[len(prefix):])
+                try:
+                    target = store.safe_any_path(rel)
+                except ValueError:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                if not target.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 mime, _ = mimetypes.guess_type(str(target))
+                if target.suffix.lower() == ".pdf":
+                    mime = "application/pdf"
+                elif target.suffix.lower() == ".svg":
+                    mime = "image/svg+xml"
+                elif target.suffix.lower() == ".webp":
+                    mime = "image/webp"
                 data = target.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", mime or "application/octet-stream")
+                self.send_header("Content-Disposition", "inline")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -126,16 +142,49 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+
+            if parsed.path == "/api/import":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length > 0 else b""
+                    name = (qs.get("name") or ["imported_file"])[0]
+                    folder = (qs.get("folder") or [""])[0]
+                    item = store.import_file(name, raw, folder=folder)
+                    self._send_json(item, 201)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
             body = self._read_json()
 
             if parsed.path == "/api/notes":
-                note = store.create_note(body.get("title") or "Untitled Note")
+                note = store.create_note(
+                    title=body.get("title") or "Untitled Note",
+                    folder=str(body.get("folder") or ""),
+                )
                 threading.Thread(
                     target=_bg_sync,
                     args=(note["rel_path"], note["title"], note["markdown"], note["is_voice"]),
                     daemon=True,
                 ).start()
                 self._send_json(note, 201)
+                return
+
+            if parsed.path == "/api/folder":
+                try:
+                    folder = store.create_folder(str(body.get("rel_path") or ""))
+                    self._send_json(folder, 201)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if parsed.path == "/api/rename":
+                try:
+                    res = store.rename_path(str(body.get("old_path") or ""), str(body.get("new_path") or ""))
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
                 return
 
             if parsed.path == "/api/note":
@@ -329,6 +378,14 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 rel = (qs.get("path") or [""])[0]
                 store.delete_note(rel)
                 self._send_json({"deleted": rel})
+                return
+            if parsed.path == "/api/path":
+                rel = (qs.get("path") or [""])[0]
+                try:
+                    store.delete_path(rel)
+                    self._send_json({"deleted": rel})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
                 return
             if parsed.path == "/api/voiceprints":
                 vp_id = (qs.get("id") or [""])[0]

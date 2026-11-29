@@ -663,3 +663,200 @@ html, body, #root {
   border-bottom: 1px solid var(--border);
   background: var(--surface-card);
 }
+
+/* Orb-style Collapsible Folder Tree */
+.note-rail.drag-over {
+  outline: 1.5px dashed var(--blue);
+  outline-offset: -4px;
+}
+.tree-folder-group {
+  display: flex;
+  flex-direction: column;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  color: var(--fg);
+  font-size: 13px;
+  user-select: none;
+  transition: background 0.12s ease;
+}
+.tree-row:hover {
+  background: var(--surface-hover);
+}
+.tree-row.active {
+  background: var(--surface-hover);
+  color: var(--fg-strong);
+  font-weight: 500;
+}
+.tree-row.folder-row {
+  color: var(--fg-muted);
+  font-weight: 500;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+.tree-row.folder-row.folder-active {
+  color: var(--fg-strong);
+}
+.tree-chevron {
+  width: 11px;
+  font-size: 10px;
+  color: var(--fg-subtle);
+  text-align: center;
+  flex-shrink: 0;
+}
+.tree-folder-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+.tree-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-count {
+  font-size: 11px;
+  color: var(--fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.tree-row.note-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.tree-note-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tree-note-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tree-preview {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-badge {
+  font-family: "Lilex", ui-monospace, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+.file-badge.kind-pdf { color: var(--red, #e05d5d); }
+.file-badge.kind-image { color: var(--blue); }
+.file-badge.kind-audio { color: var(--green); }
+
+/* Markdown Embedded Images & File Visualizer */
+.preview .md-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  margin: 12px 0;
+  display: block;
+}
+.file-viewer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  background: var(--surface);
+}
+.image-viewer-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow: auto;
+  cursor: zoom-in;
+}
+.image-viewer-wrap.zoomed {
+  align-items: flex-start;
+  justify-content: flex-start;
+  cursor: zoom-out;
+}
+.image-viewer {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+.image-viewer-wrap.zoomed .image-viewer {
+  max-width: none;
+  max-height: none;
+}
+.pdf-viewer {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: none;
+  background: var(--surface);
+}
+.media-viewer-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+}
+.video-viewer {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.text-viewer {
+  flex: 1;
+  margin: 0;
+  padding: 24px 28px;
+  font-family: "Lilex", ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+}
+.file-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 32px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+}
+.file-card-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.file-card-meta {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
