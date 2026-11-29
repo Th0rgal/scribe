@@ -805,98 +805,149 @@ export function App() {
     pollPhoneLive();
   });
 
-  function fileBadge(kind?: FileKind): string {
-    switch (kind) {
-      case "image": return "IMG";
-      case "pdf": return "PDF";
-      case "audio": return "AUD";
-      case "video": return "VID";
-      case "text": return "TXT";
-      default: return "FILE";
+  function NodeIcon(props: { node: TreeNode; expanded?: boolean }) {
+    if (props.node.type === "folder") {
+      return (
+        <span class={"tree-icon folder-icon" + (props.expanded ? " open" : "")}>
+          <Show
+            when={props.expanded}
+            fallback={
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.1L7.5 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+              </svg>
+            }
+          >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.1L7.5 4.5H12.5C13.33 4.5 14 5.17 14 6V6.8H3.8L2.2 12.2C2.07 11.98 2 11.75 2 11.5V4.5Z" />
+              <path d="M2.4 12.4L3.8 7H14L12.7 12.2C12.56 12.67 12.13 13 11.64 13H3.3C2.8 13 2.38 12.75 2.4 12.4Z" />
+            </svg>
+          </Show>
+        </span>
+      );
     }
+    if (props.node.type === "note") {
+      if (props.node.is_voice) {
+        return (
+          <span class="tree-icon voice-icon">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round">
+              <line x1="3" y1="6.5" x2="3" y2="9.5" />
+              <line x1="6.3" y1="4" x2="6.3" y2="12" />
+              <line x1="9.7" y1="2.8" x2="9.7" y2="13.2" />
+              <line x1="13" y1="6" x2="13" y2="10" />
+            </svg>
+          </span>
+        );
+      }
+      return (
+        <span class="tree-icon note-icon">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 2.5H9.5L12.5 5.5V13.5H4V2.5Z" />
+            <path d="M9.5 2.5V5.5H12.5" />
+            <line x1="6" y1="8.2" x2="10.5" y2="8.2" />
+            <line x1="6" y1="10.8" x2="9.2" y2="10.8" />
+          </svg>
+        </span>
+      );
+    }
+    if (props.node.kind === "image") {
+      return (
+        <span class="tree-icon img-icon">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="3" width="11" height="10" rx="1.6" />
+            <circle cx="6" cy="6.5" r="1" />
+            <path d="M3 11.5L6.5 8.2L9 10.5L11 8.8L13.5 11.5" />
+          </svg>
+        </span>
+      );
+    }
+    if (props.node.kind === "pdf") {
+      return (
+        <span class="tree-icon pdf-icon">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 2.5H9.5L12.5 5.5V13.5H4V2.5Z" />
+            <path d="M9.5 2.5V5.5H12.5" />
+            <path d="M6 10.5C6.8 9.2 8.2 7.8 9.8 7.8C10.5 7.8 10.8 8.3 10.3 8.9C9.7 9.5 7.8 9.6 6.2 10.5" />
+          </svg>
+        </span>
+      );
+    }
+    return (
+      <span class="tree-icon file-icon">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 2.5H9.5L12.5 5.5V13.5H4V2.5Z" />
+          <path d="M9.5 2.5V5.5H12.5" />
+        </svg>
+      </span>
+    );
   }
 
   function TreeBranch(props: { nodes: TreeNode[]; depth: number }) {
     return (
-      <For each={props.nodes}>
-        {(node) => (
-          <Show
-            when={node.type === "folder"}
-            fallback={
-              <Show
-                when={node.type === "note"}
-                fallback={
+      <div class={props.depth > 0 ? "orb-tree-children" : "orb-tree-root"}>
+        <For each={props.nodes}>
+          {(node) => {
+            const isOpen = () => Boolean(expandedFolders()[node.rel_path] || query().trim());
+            return (
+              <div class={"orb-tree-node" + (props.depth > 0 ? " has-branch" : "")}>
+                <Show
+                  when={node.type === "folder"}
+                  fallback={
+                    <div
+                      class={
+                        "orb-tree-row" +
+                        ((node.type === "note" && !selectedFile() && node.rel_path === currentPath()) ||
+                        (node.type === "file" && selectedFile()?.rel_path === node.rel_path)
+                          ? " active"
+                          : "")
+                      }
+                      onClick={() => {
+                        setCtxMenu(null);
+                        if (node.type === "note") openNote(node.rel_path);
+                        else openFile(node);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setCtxMenu({ x: e.clientX, y: e.clientY, node });
+                      }}
+                    >
+                      <NodeIcon node={node} />
+                      <span class="tree-label">{node.title || node.name}</span>
+                    </div>
+                  }
+                >
                   <div
-                    class={"tree-row file-row" + (selectedFile()?.rel_path === node.rel_path ? " active" : "")}
-                    style={`padding-left: ${10 + props.depth * 14}px;`}
+                    class={"orb-tree-row folder-row" + (activeFolder() === node.rel_path ? " folder-active" : "")}
                     onClick={() => {
                       setCtxMenu(null);
-                      openFile(node);
+                      toggleFolder(node.rel_path);
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       setCtxMenu({ x: e.clientX, y: e.clientY, node });
                     }}
                   >
-                    <span class={`file-badge kind-${node.kind || "binary"}`}>{fileBadge(node.kind)}</span>
+                    <NodeIcon node={node} expanded={isOpen()} />
                     <span class="tree-label">{node.name}</span>
+                    <button
+                      class="orb-folder-add"
+                      title={`New note in ${node.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openNewNoteComposer(node.rel_path);
+                      }}
+                    >
+                      +
+                    </button>
                   </div>
-                }
-              >
-                <div
-                  class={"tree-row note-row" + (!selectedFile() && node.rel_path === currentPath() ? " active" : "")}
-                  style={`padding-left: ${10 + props.depth * 14}px;`}
-                  onClick={() => {
-                    setCtxMenu(null);
-                    openNote(node.rel_path);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setCtxMenu({ x: e.clientX, y: e.clientY, node });
-                  }}
-                >
-                  <div class="tree-note-head">
-                    <span class="tree-label">{node.title || node.name}</span>
-                    <Show when={node.is_voice}>
-                      <span class="file-badge kind-audio">REC</span>
-                    </Show>
-                  </div>
-                  <div class="tree-note-sub">
-                    <span class="tree-preview">{node.preview || "Empty note"}</span>
-                  </div>
-                </div>
-              </Show>
-            }
-          >
-            <div class="tree-folder-group">
-              <div
-                class={"tree-row folder-row" + (activeFolder() === node.rel_path ? " folder-active" : "")}
-                style={`padding-left: ${8 + props.depth * 14}px;`}
-                onClick={() => {
-                  setCtxMenu(null);
-                  toggleFolder(node.rel_path);
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setCtxMenu({ x: e.clientX, y: e.clientY, node });
-                }}
-              >
-                <span class="tree-chevron">{expandedFolders()[node.rel_path] || query().trim() ? "▾" : "▸"}</span>
-                <span class="tree-folder-icon">
-                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                    <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
-                  </svg>
-                </span>
-                <span class="tree-label">{node.name}</span>
-                <span class="tree-count">{(node.children || []).length}</span>
+                  <Show when={isOpen() && (node.children || []).length > 0}>
+                    <TreeBranch nodes={node.children || []} depth={props.depth + 1} />
+                  </Show>
+                </Show>
               </div>
-              <Show when={expandedFolders()[node.rel_path] || query().trim()}>
-                <TreeBranch nodes={node.children || []} depth={props.depth + 1} />
-              </Show>
-            </div>
-          </Show>
-        )}
-      </For>
+            );
+          }}
+        </For>
+      </div>
     );
   }
 

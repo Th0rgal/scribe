@@ -64,15 +64,15 @@ html, body, #root {
 }
 
 .note-rail {
-  width: 268px;
+  width: 260px;
   min-width: 220px;
   display: flex;
   flex-direction: column;
-  background: rgba(18, 19, 19, 0.88);
+  background: rgba(16, 17, 18, 0.56);
   border-right: 1px solid var(--border);
 }
 [data-theme="light"] .note-rail {
-  background: rgba(246, 246, 244, 0.86);
+  background: rgba(246, 246, 244, 0.62);
 }
 
 .rail-header {
@@ -726,56 +726,116 @@ html, body, #root {
   background: var(--surface-card);
 }
 
-/* Orb-style Collapsible Folder Tree */
+/* Orb-style Collapsible Folder Tree with Connector Lines */
 .note-rail.drag-over {
   outline: 1.5px dashed var(--blue);
   outline-offset: -4px;
 }
-.tree-folder-group {
+.orb-tree-root {
   display: flex;
   flex-direction: column;
+  gap: 1px;
+  padding: 2px 6px 12px;
 }
-.tree-row {
+.orb-tree-children {
+  position: relative;
+  margin-left: 15px;
+  padding-left: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.orb-tree-node {
+  position: relative;
+}
+/* Vertical + horizontal L/T tree connector lines matching Orb */
+.orb-tree-node.has-branch::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.11);
+}
+.orb-tree-node.has-branch:last-child::before {
+  bottom: auto;
+  height: 14px;
+}
+.orb-tree-node.has-branch::after {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 14px;
+  width: 10px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.11);
+}
+.orb-tree-node.has-branch:last-child::after {
+  top: 10px;
+  height: 5px;
+  width: 10px;
+  background: transparent;
+  border-left: 1px solid rgba(255, 255, 255, 0.11);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.11);
+  border-bottom-left-radius: 4px;
+}
+[data-theme="light"] .orb-tree-node.has-branch::before,
+[data-theme="light"] .orb-tree-node.has-branch::after {
+  background: rgba(17, 19, 24, 0.12);
+}
+[data-theme="light"] .orb-tree-node.has-branch:last-child::after {
+  background: transparent;
+  border-color: rgba(17, 19, 24, 0.12);
+}
+
+.orb-tree-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-radius: 7px;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
   cursor: pointer;
   color: var(--fg);
   font-size: 13px;
   user-select: none;
-  transition: background 0.12s ease;
+  transition: background 0.1s ease;
 }
-.tree-row:hover {
+.orb-tree-row:hover {
   background: var(--surface-hover);
 }
-.tree-row.active {
+.orb-tree-row.active {
   background: var(--surface-hover);
   color: var(--fg-strong);
   font-weight: 500;
 }
-.tree-row.folder-row {
-  color: var(--fg-muted);
-  font-weight: 500;
-  padding-top: 5px;
-  padding-bottom: 5px;
+.orb-tree-row.folder-row {
+  color: var(--fg);
 }
-.tree-row.folder-row.folder-active {
-  color: var(--fg-strong);
-}
-.tree-chevron {
-  width: 11px;
-  font-size: 10px;
-  color: var(--fg-subtle);
-  text-align: center;
-  flex-shrink: 0;
-}
-.tree-folder-icon {
+.tree-icon {
   display: inline-flex;
   align-items: center;
-  color: var(--fg-muted);
+  justify-content: center;
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
+  color: var(--fg-muted);
+}
+.tree-icon.folder-icon {
+  color: #84b496;
+}
+[data-theme="light"] .tree-icon.folder-icon {
+  color: #3d7d59;
+}
+.tree-icon.voice-icon {
+  color: #84b496;
+}
+.tree-icon.img-icon {
+  color: var(--blue);
+}
+.tree-icon.pdf-icon {
+  color: var(--red);
 }
 .tree-label {
   flex: 1;
@@ -784,50 +844,26 @@ html, body, #root {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tree-count {
-  font-size: 11px;
+.orb-folder-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
   color: var(--fg-subtle);
-  font-variant-numeric: tabular-nums;
-}
-.tree-row.note-row {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 2px;
-  padding-top: 7px;
-  padding-bottom: 7px;
-}
-.tree-note-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.tree-note-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.tree-preview {
-  font-size: 11.5px;
-  color: var(--fg-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.file-badge {
-  font-family: "Lilex", ui-monospace, monospace;
-  font-size: 9.5px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--surface-card);
-  color: var(--fg-muted);
+  font-size: 14px;
+  cursor: pointer;
   flex-shrink: 0;
+  opacity: 0.7;
 }
-.file-badge.kind-pdf { color: var(--red, #e05d5d); }
-.file-badge.kind-image { color: var(--blue); }
-.file-badge.kind-audio { color: var(--green); }
+.orb-folder-add:hover {
+  opacity: 1;
+  color: var(--fg-strong);
+  background: var(--surface-hover);
+}
 
 /* Markdown Embedded Images & File Visualizer */
 .preview .md-img {
