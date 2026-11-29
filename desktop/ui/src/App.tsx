@@ -140,6 +140,7 @@ export function App() {
   const [newNoteDraft, setNewNoteDraft] = createSignal("");
   const [recFolder, setRecFolder] = createSignal("");
   const [recSource, setRecSource] = createSignal<"desktop" | "phone">("desktop");
+  const [folderMenuOpen, setFolderMenuOpen] = createSignal(false);
   const [navHistory, setNavHistory] = createSignal<Array<{ kind: "note" | "file"; path: string }>>([]);
   const [navIndex, setNavIndex] = createSignal(-1);
   const [query, setQuery] = createSignal("");
@@ -865,8 +866,57 @@ export function App() {
     );
   }
 
+  function FolderPicker(props: { value: string; onChange: (v: string) => void }) {
+    return (
+      <div class="orb-dropdown" onClick={(e) => e.stopPropagation()}>
+        <button
+          class="orb-dropdown-trigger"
+          onClick={() => setFolderMenuOpen((v) => !v)}
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+            <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
+          </svg>
+          <span>{props.value || "Notes"}</span>
+          <span class="orb-dropdown-caret">⌄</span>
+        </button>
+        <Show when={folderMenuOpen()}>
+          <div class="orb-dropdown-menu">
+            <button
+              class={"orb-dropdown-item" + (props.value === "" ? " active" : "")}
+              onClick={() => {
+                props.onChange("");
+                setFolderMenuOpen(false);
+              }}
+            >
+              <span>Notes (Root)</span>
+            </button>
+            <For each={allFolders()}>
+              {(f) => (
+                <button
+                  class={"orb-dropdown-item" + (props.value === f ? " active" : "")}
+                  onClick={() => {
+                    props.onChange(f);
+                    setFolderMenuOpen(false);
+                  }}
+                >
+                  <span>{f}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
+    );
+  }
+
   return (
-    <div class="scribe-shell" onClick={() => setCtxMenu(null)}>
+    <div
+      class="scribe-shell"
+      onClick={() => {
+        setCtxMenu(null);
+        setFolderMenuOpen(false);
+      }}
+    >
       <input
         ref={fileInputRef}
         type="file"
@@ -1094,21 +1144,7 @@ export function App() {
           <section class="orb-composer-stage">
             <div class="orb-composer-wrap">
               <div class="orb-composer-meta">
-                <label class="orb-folder-select-wrap">
-                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                    <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
-                  </svg>
-                  <select
-                    class="orb-folder-select"
-                    value={newNoteFolder()}
-                    onChange={(e) => setNewNoteFolder(e.currentTarget.value)}
-                  >
-                    <option value="">~/Notes (Root)</option>
-                    <For each={allFolders()}>
-                      {(f) => <option value={f}>{f}</option>}
-                    </For>
-                  </select>
-                </label>
+                <FolderPicker value={newNoteFolder()} onChange={setNewNoteFolder} />
                 <button class="orb-meta-btn" onClick={() => createFolder(newNoteFolder())}>+ Folder</button>
               </div>
               <div class="orb-composer-card">
@@ -1142,21 +1178,7 @@ export function App() {
               fallback={
                 <div class="orb-composer-wrap">
                   <div class="orb-composer-meta">
-                    <label class="orb-folder-select-wrap">
-                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
-                        <path d="M2 4.5C2 3.67 2.67 3 3.5 3H6.2L7.6 4.5H12.5C13.33 4.5 14 5.17 14 6V11.5C14 12.33 13.33 13 12.5 13H3.5C2.67 13 2 12.33 2 11.5V4.5Z" />
-                      </svg>
-                      <select
-                        class="orb-folder-select"
-                        value={recFolder()}
-                        onChange={(e) => setRecFolder(e.currentTarget.value)}
-                      >
-                        <option value="">~/Notes (Root)</option>
-                        <For each={allFolders()}>
-                          {(f) => <option value={f}>{f}</option>}
-                        </For>
-                      </select>
-                    </label>
+                    <FolderPicker value={recFolder()} onChange={setRecFolder} />
                     <button
                       class={"orb-meta-btn" + (recSource() === "desktop" ? " active" : "")}
                       onClick={() => setRecSource("desktop")}
@@ -1212,7 +1234,8 @@ export function App() {
                           }
                         }}
                       >
-                        ● Start Recording
+                        <span class="orb-rec-dot" />
+                        Start recording
                       </button>
                     </div>
                   </div>
