@@ -609,19 +609,81 @@ html, body, #root {
   gap: 10px;
 }
 .copilot-msg {
-  padding: 9px 11px;
-  border-radius: 9px;
+  padding: 6px 2px;
   font-size: 13px;
   line-height: 1.55;
-  border: 1px solid var(--border);
+  color: var(--fg);
 }
 .copilot-msg.user {
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
   background: var(--surface-hover);
+  color: var(--fg-strong);
   align-self: flex-end;
   max-width: 90%;
 }
 .copilot-msg.assistant {
-  background: var(--bg);
+  background: transparent;
+  border: none;
+}
+.copilot-msg-body h1,
+.copilot-msg-body h2,
+.copilot-msg-body h3 {
+  margin: 10px 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.copilot-msg-body .md-li {
+  margin: 3px 0;
+}
+.copilot-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+.thinking-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+.thinking-dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--fg-muted);
+  animation: thinkBounce 1.2s ease-in-out infinite;
+}
+.thinking-dots span:nth-child(2) { animation-delay: 0.2s; }
+.thinking-dots span:nth-child(3) { animation-delay: 0.4s; }
+@keyframes thinkBounce {
+  0%, 80%, 100% { opacity: 0.3; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
+.orb-send-btn {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 12px;
+  background: var(--surface-hover);
+  color: var(--fg-strong);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.orb-send-btn:hover:not(:disabled) {
+  border-color: var(--fg-subtle);
+}
+.orb-send-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.mermaid-loading {
+  font-size: 12px;
+  color: var(--fg-muted);
+  padding: 8px 0;
 }
 .copilot-tools {
   display: flex;

@@ -76,9 +76,23 @@ function renderMarkdownWithKatex(md: string): string {
 }
 
 function formatPlainMarkdown(chunk: string): string {
-  let html = escapeHtml(chunk);
-  html = html.replace(/```mermaid\n([\s\S]*?)```/g, (_, code) => `<div class="mermaid-wrap"><div class="mermaid">${code}</div></div>`);
-  html = html.replace(/```[\w-]*\n([\s\S]*?)```/g, (_, code) => `<pre><code>${code}</code></pre>`);
+  const blocks: string[] = [];
+  const stash = (htmlBlock: string) => {
+    const idx = blocks.length;
+    blocks.push(htmlBlock);
+    return `\u0000BLOCK_${idx}\u0000`;
+  };
+
+  // Extract fenced blocks BEFORE newline-to-<br/> conversion so Mermaid & code keep real newlines
+  let text = chunk.replace(/```mermaid\r?\n([\s\S]*?)```/g, (_, code) => {
+    const encoded = encodeURIComponent(code.trim());
+    return stash(`<div class="mermaid-wrap" data-mermaid="${encoded}"><div class="mermaid-loading">Rendering diagram…</div></div>`);
+  });
+  text = text.replace(/```[\w-]*\r?\n([\s\S]*?)```/g, (_, code) => {
+    return stash(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
+  });
+
+  let html = escapeHtml(text);
   html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
   html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawUrl) => {
     const u = rawUrl.trim();
@@ -90,10 +104,13 @@ function formatPlainMarkdown(chunk: string): string {
   html = html.replace(/^# (.+)$/gm, "<h1>$1</h1>");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  html = html.replace(/^- \[x\] (.+)$/gm, "<div>☑ $1</div>");
-  html = html.replace(/^- \[ \] (.+)$/gm, "<div>☐ $1</div>");
-  html = html.replace(/^- (.+)$/gm, "<div>• $1</div>");
+  html = html.replace(/^- \[x\] (.+)$/gm, "<div class=\"md-li\">☑ $1</div>");
+  html = html.replace(/^- \[ \] (.+)$/gm, "<div class=\"md-li\">☐ $1</div>");
+  html = html.replace(/^- (.+)$/gm, "<div class=\"md-li\">• $1</div>");
   html = html.replace(/\n\n+/g, "<br/><br/>").replace(/\n/g, "<br/>");
+  // Clean up redundant <br/> immediately after block elements
+  html = html.replace(/(<\/h[1-3]>|<\/div>)(<br\/>)+/g, "$1");
+  html = html.replace(/\u0000BLOCK_(\d+)\u0000/g, (_, i) => blocks[Number(i)] || "");
   return html;
 }
 
@@ -188,29 +205,46 @@ export function App() {
   let newNoteInputRef: HTMLTextAreaElement | undefined;
   let editorRef: HTMLTextAreaElement | undefined;
   let copilotInputRef: HTMLInputElement | undefined;
+  let copilotMessagesRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   let importTargetFolder = "";
+  let mermaidCounter = 0;
 
   createEffect(() => {
     const t = theme();
     document.documentElement.dataset.theme = t;
-    mermaid.initialize({ startOnLoad: false, theme: t === "dark" ? "dark" : "default", securityLevel: "strict" });
+    mermaid.initialize({ startOnLoad: false, theme: t === "dark" ? "dark" : "default", securityLevel: "loose" });
   });
 
   function renderMermaidDiagrams() {
     requestAnimationFrame(() => {
-      const nodes = document.querySelectorAll<HTMLElement>(".mermaid:not([data-processed])");
-      if (nodes.length > 0) {
-        mermaid.run({ nodes }).catch(() => {});
-      }
+      const nodes = document.querySelectorAll<HTMLElement>(".mermaid-wrap[data-mermaid]:not([data-rendered])");
+      nodes.forEach(async (el) => {
+        el.dataset.rendered = "1";
+        const code = decodeURIComponent(el.dataset.mermaid || "");
+        if (!code) return;
+        try {
+          const id = `mmd_${Date.now()}_${++mermaidCounter}`;
+          const { svg } = await mermaid.render(id, code);
+          el.innerHTML = svg;
+        } catch (err) {
+          el.innerHTML = `<pre class="mermaid-err"><code>${escapeHtml(code)}</code></pre>`;
+        }
+      });
     });
   }
 
   createEffect(() => {
     previewHtml();
     copilotMsgs();
+    copilotBusy();
     mode();
     renderMermaidDiagrams();
+    requestAnimationFrame(() => {
+      if (copilotMessagesRef) {
+        copilotMessagesRef.scrollTop = copilotMessagesRef.scrollHeight;
+      }
+    });
   });
 
   function collectFolders(nodes: TreeNode[]): string[] {
@@ -1429,7 +1463,7 @@ export function App() {
               <button class="icon-btn" onClick={() => setCopilotOpen(false)}>✕</button>
             </div>
           </div>
-          <div class="copilot-messages">
+          <div class="copilot-messages" ref={copilotMessagesRef}>
             <Show when={copilotMsgs().length === 0}>
               <div class="vp-empty">
                 Ask about this note, your live phone class, Hindsight memory, or ask to edit / create notes with Mermaid diagrams.
@@ -1443,10 +1477,16 @@ export function App() {
                       <For each={m.tools}>{(t) => <span class="copilot-tool-chip">{t}</span>}</For>
                     </div>
                   </Show>
-                  <div innerHTML={renderMarkdownWithKatex(m.content)} />
+                  <div class="copilot-msg-body" innerHTML={renderMarkdownWithKatex(m.content)} />
                 </div>
               )}
             </For>
+            <Show when={copilotBusy()}>
+              <div class="copilot-thinking">
+                <span class="thinking-dots"><span /><span /><span /></span>
+                <span>Thinking…</span>
+              </div>
+            </Show>
           </div>
           <div class="copilot-input-row">
             <input
@@ -1457,7 +1497,7 @@ export function App() {
               onInput={(e) => setCopilotInput(e.currentTarget.value)}
               onKeyDown={(e) => e.key === "Enter" && sendCopilot()}
             />
-            <button class="icon-btn primary" disabled={copilotBusy()} onClick={sendCopilot}>
+            <button class="orb-send-btn" disabled={copilotBusy()} onClick={sendCopilot}>
               {copilotBusy() ? "…" : "Send"}
             </button>
           </div>
