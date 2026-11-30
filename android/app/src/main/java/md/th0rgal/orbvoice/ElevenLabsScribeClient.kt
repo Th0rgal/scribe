@@ -1,15 +1,12 @@
 package md.th0rgal.orbvoice
 
-import android.util.Base64
+import md.th0rgal.scribe.realtime.ScribeRealtimeSocket
 import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -31,14 +28,6 @@ class ElevenLabsScribeClient(
 ) {
     companion object {
         private const val TAG = "ElevenLabsScribe"
-        private val sharedHttpClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(0, TimeUnit.MILLISECONDS)
-                .pingInterval(20, TimeUnit.SECONDS)
-                .build()
-        }
-
         private val batchHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
@@ -140,112 +129,53 @@ class ElevenLabsScribeClient(
 
     private val failed = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
-    @Volatile
-    private var ws: WebSocket? = null
+    @Volatile private var socket: ScribeRealtimeSocket? = null
 
-    val isHealthy: Boolean
-        get() = ws != null && !failed.get() && !closed.get()
+    val isHealthy: Boolean get() = socket != null && !failed.get() && !closed.get()
 
     fun start(): Boolean {
-        val cleanKey = apiKey.trim()
-        if (cleanKey.isEmpty()) {
-            failed.set(true)
-            return false
-        }
+        if (apiKey.isBlank()) return false
         return try {
-            val url = "wss://api.elevenlabs.io/v1/speech-to-text/realtime" +
-                "?model_id=scribe_v2_realtime" +
-                "&audio_format=pcm_$sampleRate" +
-                "&commit_strategy=vad" +
-                "&vad_silence_threshold_secs=$vadSilenceThresholdSecs"
-            val req = Request.Builder()
-                .url(url)
-                .header("xi-api-key", cleanKey)
-                .build()
-            ws = sharedHttpClient.newWebSocket(
-                req,
-                object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) {
-                        Log.i(TAG, "Connected to ElevenLabs Scribe v2 Realtime")
+            socket = ScribeRealtimeSocket.meeting(apiKey.trim(), sampleRate, vadSilenceThresholdSecs,
+                object : ScribeRealtimeSocket.Listener {
+                    override fun partial(text: String) {
+                        if (isHealthy && text.isNotEmpty()) onPartial(text)
                     }
 
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        if (closed.get()) return
-                        try {
-                            val obj = JSONObject(text)
-                            val msgType = obj.optString("message_type", "")
-                            val transcript = obj.optString("text", "").trim()
-                            when (msgType) {
-                                "partial_transcript" -> {
-                                    if (transcript.isNotEmpty()) onPartial(transcript)
-                                }
-                                "committed_transcript", "committed_transcript_with_timestamps" -> {
-                                    if (transcript.isNotEmpty()) onCommitted(transcript)
-                                }
-                                "auth_error", "quota_exceeded", "error" -> {
-                                    val err = obj.optString("error", msgType)
-                                    Log.w(TAG, "Server error: $err")
-                                    failed.set(true)
-                                    onFailure(err)
-                                }
-                            }
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Parse error: ${t.message}")
-                        }
+                    override fun committed(text: String) {
+                        if (isHealthy && text.isNotEmpty()) onCommitted(text)
                     }
 
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        if (closed.get()) return
-                        val msg = t.message ?: response?.message ?: "WebSocket failure"
-                        Log.w(TAG, "Scribe Realtime WS failed: $msg")
-                        failed.set(true)
-                        onFailure(msg)
-                    }
-
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                        if (!closed.get() && code != 1000) {
-                            failed.set(true)
-                            onFailure("WS closed ($code): $reason")
-                        }
-                    }
-                }
-            )
-            true
-        } catch (t: Throwable) {
-            Log.w(TAG, "Init error: ${t.message}")
-            failed.set(true)
-            onFailure(t.message ?: "Init error")
+                    override fun failed() = fail()
+                })
+            isHealthy
+        } catch (_: Exception) {
+            fail()
             false
         }
     }
 
-    fun sendPcm(shorts: ShortArray, count: Int) {
-        val socket = ws ?: return
-        if (failed.get() || closed.get() || count <= 0) return
-        val bytes = ByteArray(count * 2)
-        for (i in 0 until count) {
-            val s = shorts[i].toInt()
-            bytes[i * 2] = (s and 0xFF).toByte()
-            bytes[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
-        }
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        val payload = JSONObject().apply {
-            put("message_type", "input_audio_chunk")
-            put("audio_base_64", b64)
-            put("sample_rate", sampleRate)
-        }.toString()
-        if (!socket.send(payload)) {
-            failed.set(true)
-            onFailure("WebSocket send queue full or closed")
+    private fun fail() {
+        if (!closed.get() && failed.compareAndSet(false, true)) {
+            socket?.cancel()
+            onFailure("Scribe realtime connection failed")
         }
     }
 
-    fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        try {
-            ws?.close(1000, "recording stopped")
-        } catch (_: Throwable) {
+    fun sendPcm(shorts: ShortArray, count: Int) {
+        if (!isHealthy || count <= 0) return
+        val pcm = ByteArray(count * 2)
+        for (i in 0 until count) {
+            val sample = shorts[i].toInt()
+            pcm[i * 2] = sample.toByte()
+            pcm[i * 2 + 1] = (sample shr 8).toByte()
         }
-        ws = null
+        if (socket?.send(pcm) != true) fail()
+    }
+
+    fun close() {
+        closed.set(true)
+        socket?.cancel()
+        socket = null
     }
 }
