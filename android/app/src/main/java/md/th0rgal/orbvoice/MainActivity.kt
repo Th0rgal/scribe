@@ -601,8 +601,48 @@ private fun OrbVoiceApp(
             },
             onShareTranscript = { shareFile(note.markdownPath, "text/markdown", "Share Transcript") },
             onShareAudio = {
-                val mime = if (note.audioPath.endsWith(".mp3", true)) "audio/mpeg" else "audio/mp4"
+                val mime = when {
+                    note.audioPath.endsWith(".mp3", true) -> "audio/mpeg"
+                    note.audioPath.endsWith(".wav", true) -> "audio/wav"
+                    else -> "audio/mp4"
+                }
                 shareFile(note.audioPath, mime, "Share Audio Recording")
+            },
+            hasElevenLabs = orbCfg.elevenLabsApiKey.isNotBlank(),
+            onReDiarizeElevenLabs = {
+                deepPolishingNoteId = note.id
+                scope.launch {
+                    val audioFile = File(note.audioPath)
+                    if (!audioFile.isFile) {
+                        deepPolishingNoteId = null
+                        showNotice("Audio file not found for this note")
+                        return@launch
+                    }
+                    val existingNames = note.segments.associate { it.speakerIndex to it.speakerName }
+                    val diarized = withContext(Dispatchers.IO) {
+                        ElevenLabsScribeClient.diarizeBatch(
+                            apiKey = orbCfg.elevenLabsApiKey,
+                            audioFile = audioFile,
+                            speakerNames = existingNames,
+                            languageCode = orbCfg.sttLanguage
+                        )
+                    }
+                    deepPolishingNoteId = null
+                    if (diarized.isNullOrEmpty()) {
+                        showNotice("ElevenLabs Scribe v2 re-transcription failed")
+                    } else {
+                        val spkCount = diarized.map { it.speakerIndex }.distinct().size.coerceAtLeast(1)
+                        val updated = note.copy(
+                            segments = diarized,
+                            speakerCount = spkCount,
+                            engineUsed = "ElevenLabs Scribe v2 (diarized)"
+                        )
+                        withContext(Dispatchers.IO) { VoiceNoteStore.saveNote(context, updated) }
+                        reloadNotes()
+                        selectedNote = updated
+                        showNotice("Re-transcribed with ElevenLabs Scribe v2 ($spkCount speakers)")
+                    }
+                }
             },
             onDeepAudioPolish = {
                 deepPolishingNoteId = note.id
@@ -1946,6 +1986,8 @@ private fun NoteDetailSheet(
     onRenameSpeaker: (Int, String) -> Unit,
     onShareTranscript: () -> Unit,
     onShareAudio: () -> Unit,
+    hasElevenLabs: Boolean = false,
+    onReDiarizeElevenLabs: () -> Unit = {},
     onDeepAudioPolish: () -> Unit,
     onSyncSpark: () -> Unit,
     onDelete: () -> Unit
@@ -2029,19 +2071,28 @@ private fun NoteDetailSheet(
             }
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasElevenLabs) {
+                    ActionPill(
+                        label = if (isDeepPolishing) "Working…" else "ElevenLabs v2",
+                        icon = Icons.Rounded.GraphicEq,
+                        tint = OrbGreen,
+                        onClick = { if (!isDeepPolishing) onReDiarizeElevenLabs() },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
                 ActionPill(
-                    label = if (isDeepPolishing) "Polishing…" else "Deep Audio ($deepModelLabel)",
+                    label = if (isDeepPolishing) "Polishing…" else "Deep Audio",
                     icon = Icons.Rounded.AutoAwesome,
                     tint = OrbAmber,
                     onClick = { if (!isDeepPolishing) onDeepAudioPolish() },
-                    modifier = Modifier.weight(1.25f)
+                    modifier = Modifier.weight(1f)
                 )
                 ActionPill(
-                    label = if (isSyncing) "Syncing…" else if (note.syncedToSpark) "Synced" else "Spark Sync",
+                    label = if (isSyncing) "Syncing…" else if (note.syncedToSpark) "Synced" else "Spark",
                     icon = Icons.Rounded.CloudUpload,
                     tint = if (note.syncedToSpark) OrbGreen else OrbFgStrong,
                     onClick = { if (!isSyncing) onSyncSpark() },
-                    modifier = Modifier.weight(0.75f)
+                    modifier = Modifier.weight(0.8f)
                 )
             }
 
@@ -2115,7 +2166,12 @@ private fun SettingsModalSheet(
     var autoTranslateDraft by remember { mutableStateOf(orbCfg.autoTranslateTarget) }
     var localAsrDraft by remember { mutableStateOf(orbCfg.localAsrModel) }
     var elevenLabsKeyDraft by remember { mutableStateOf(orbCfg.elevenLabsApiKey) }
+    var sttProviderDraft by remember { mutableStateOf(orbCfg.sttProvider) }
+    var sttLangDraft by remember { mutableStateOf(orbCfg.sttLanguage) }
+    var elTestStatus by remember { mutableStateOf<String?>(null) }
+    var elTesting by remember { mutableStateOf(false) }
     var hindsightTokenDraft by remember { mutableStateOf(orbCfg.hindsightToken) }
+    val sheetScope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -2134,13 +2190,146 @@ private fun SettingsModalSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text("Scribe Settings", style = MaterialTheme.typography.titleMedium, color = OrbFgStrong)
+            val willUseElevenLabs = sttProviderDraft != OrbRouterConfig.STT_LOCAL && elevenLabsKeyDraft.isNotBlank()
+            Text(
+                text = if (willUseElevenLabs) {
+                    "Active STT: ElevenLabs Scribe v2 Realtime + Batch Diarize (auto-reconnect)"
+                } else if (sttProviderDraft == OrbRouterConfig.STT_LOCAL) {
+                    "Active STT: Local NPU Only (offline)"
+                } else {
+                    "Active STT: Local fallback (add ElevenLabs API key below)"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (willUseElevenLabs) OrbGreen else OrbAmber
+            )
+            Text(
+                text = "TRANSCRIPTION ENGINE (STT)",
+                fontSize = 11.sp,
+                letterSpacing = 0.8.sp,
+                color = OrbFgSubtle
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val sttModes = listOf(
+                    OrbRouterConfig.STT_AUTO to "Auto\nEL → Local",
+                    OrbRouterConfig.STT_ELEVENLABS to "ElevenLabs\nScribe v2",
+                    OrbRouterConfig.STT_LOCAL to "Local NPU\nOffline"
+                )
+                sttModes.forEach { (id, label) ->
+                    val selected = sttProviderDraft == id
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) OrbGreen.copy(alpha = 0.16f) else OrbBg)
+                            .border(1.dp, if (selected) OrbGreen else OrbBorder, RoundedCornerShape(8.dp))
+                            .clickable { sttProviderDraft = id }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) OrbGreen else OrbFgMuted,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
+                    }
+                }
+            }
+            Text(
+                text = "SPEECH LANGUAGE (LIKE PALOMA)",
+                fontSize = 11.sp,
+                letterSpacing = 0.8.sp,
+                color = OrbFgSubtle
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                OrbRouterConfig.STT_LANGUAGES.forEach { (code, shortLabel) ->
+                    val selected = sttLangDraft.equals(code, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) OrbBlue.copy(alpha = 0.22f) else OrbBg)
+                            .border(1.dp, if (selected) OrbBlue else OrbBorder, RoundedCornerShape(8.dp))
+                            .clickable { sttLangDraft = code }
+                            .padding(vertical = 7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = shortLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) OrbBlue else OrbFgMuted
+                        )
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = elevenLabsKeyDraft,
+                onValueChange = {
+                    elevenLabsKeyDraft = it
+                    elTestStatus = null
+                },
+                label = { Text("ElevenLabs API Key (scribe_v2)") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = elTestStatus ?: if (elevenLabsKeyDraft.isNotBlank()) "Key set (${elevenLabsKeyDraft.trim().take(6)}…)" else "No ElevenLabs key",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        elTestStatus?.startsWith("Connected") == true -> OrbGreen
+                        elTestStatus != null -> OrbRed
+                        elevenLabsKeyDraft.isNotBlank() -> OrbFgMuted
+                        else -> OrbFgSubtle
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    color = OrbBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, OrbBorder),
+                    modifier = Modifier.clickable(enabled = !elTesting && elevenLabsKeyDraft.isNotBlank()) {
+                        elTesting = true
+                        elTestStatus = "Testing…"
+                        sheetScope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                ElevenLabsScribeClient.testConnection(elevenLabsKeyDraft)
+                            }
+                            elTesting = false
+                            elTestStatus = res.fold(
+                                onSuccess = { it },
+                                onFailure = { "Error: ${it.message}" }
+                            )
+                        }
+                    }
+                ) {
+                    Text(
+                        text = if (elTesting) "Testing…" else "Test Key",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = OrbFgStrong,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = OrbBorder)
             Text(
                 text = "Hardware: ${npuStatus.badgeLabel} (ShMem 12ms) · WeSpeaker ResNet293-LM · Warm Pool",
                 style = MaterialTheme.typography.labelSmall,
                 color = if (npuStatus.isReady) OrbGreen else OrbFgMuted
             )
             Text(
-                text = "LOCAL ASR ENGINE (ON-DEVICE)",
+                text = "LOCAL FALLBACK ENGINE (OFFLINE / NPU)",
                 fontSize = 11.sp,
                 letterSpacing = 0.8.sp,
                 color = OrbFgSubtle
@@ -2339,22 +2528,16 @@ private fun SettingsModalSheet(
             )
             HorizontalDivider(color = OrbBorder)
             Text(
-                text = "ELEVENLABS SCRIBE REALTIME & HINDSIGHT",
+                text = "HINDSIGHT MEMORY SYNC",
                 fontSize = 11.sp,
                 letterSpacing = 0.8.sp,
                 color = OrbFgSubtle
             )
             OutlinedTextField(
-                value = elevenLabsKeyDraft,
-                onValueChange = { elevenLabsKeyDraft = it },
-                label = { Text("ElevenLabs API Key (scribe_v2_realtime)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
                 value = hindsightTokenDraft,
                 onValueChange = { hindsightTokenDraft = it },
                 label = { Text("Hindsight API Token") },
+                visualTransformation = PasswordVisualTransformation(),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -2374,7 +2557,9 @@ private fun SettingsModalSheet(
                             translateLangB = orbCfg.translateLangB,
                             localAsrModel = localAsrDraft,
                             hindsightToken = hindsightTokenDraft,
-                            elevenLabsApiKey = elevenLabsKeyDraft
+                            elevenLabsApiKey = elevenLabsKeyDraft,
+                            sttProvider = sttProviderDraft,
+                            sttLanguage = sttLangDraft
                         )
                     )
                 },

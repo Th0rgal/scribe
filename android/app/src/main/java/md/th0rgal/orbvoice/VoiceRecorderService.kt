@@ -605,13 +605,27 @@ class VoiceRecorderService : Service() {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(3200)
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 4
-        )
+        val recorder = run {
+            val primary = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 4
+            )
+            if (primary.state == AudioRecord.STATE_INITIALIZED) {
+                primary
+            } else {
+                primary.release()
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf * 4
+                )
+            }
+        }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             recording.set(false)
@@ -652,22 +666,31 @@ class VoiceRecorderService : Service() {
             }
         }
 
-        // Optional ElevenLabs Scribe v2 Realtime WebSocket STT (falls back automatically to local Parakeet NPU)
+        // ElevenLabs Scribe v2 Realtime WebSocket STT (with auto-reconnect + seamless local NPU fallback)
         val elCfg = OrbRouterConfig.load(this)
         val elPreviewTranslateInFlight = AtomicBoolean(false)
         var elLastPreviewTranslateMs = 0L
         var elLastPreviewTranslatedText = ""
-        val elevenLabsClient: ElevenLabsScribeClient? = if (elCfg.elevenLabsApiKey.isNotBlank()) {
+        val elFirstPartialMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val elevenLabsClient: ElevenLabsScribeClient? = if (elCfg.useElevenLabs) {
             ElevenLabsScribeClient(
                 apiKey = elCfg.elevenLabsApiKey,
                 sampleRate = SAMPLE_RATE,
                 vadSilenceThresholdSecs = 1.3,
+                languageCode = elCfg.sttLanguage,
+                onReady = {
+                    if (recording.get()) {
+                        val langBadge = elCfg.sttLanguage.uppercase().takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        _state.value = _state.value.copy(statusMessage = "Listening · ElevenLabs Scribe v2$langBadge")
+                    }
+                },
                 onPartial = { text ->
                     if (!recording.get()) return@ElevenLabsScribeClient
+                    val nowMs = System.currentTimeMillis() - startTimeMs
+                    elFirstPartialMs.compareAndSet(0L, nowMs)
                     _state.value = _state.value.copy(partialText = text)
                     val orbCfgPrev = OrbRouterConfig.load(this)
                     val wantLiveTx = translateModeActive || orbCfgPrev.autoTranslateTarget.isNotBlank()
-                    val nowMs = System.currentTimeMillis() - startTimeMs
                     if (wantLiveTx &&
                         text.length >= 4 &&
                         text != elLastPreviewTranslatedText &&
@@ -699,11 +722,16 @@ class VoiceRecorderService : Service() {
                 onCommitted = { text ->
                     if (!recording.get()) return@ElevenLabsScribeClient
                     val endNow = System.currentTimeMillis() - startTimeMs
-                    val snapLen = turnLen
-                    val snap = if (snapLen > 0) turnBuf.copyOf(snapLen) else ShortArray(0)
+                    // Use the rolling 3s ring buffer (actual speech that just finished) instead of
+                    // turnBuf which can overflow with leading silence on long pauses!
+                    val snap = snapshotRecentAudio(SAMPLE_RATE * 3)
                     turnLen = 0
-                    val durMs = (snap.size * 1000L) / SAMPLE_RATE
-                    val tStart = (endNow - durMs).coerceAtLeast(0L)
+                    val firstMs = elFirstPartialMs.getAndSet(0L)
+                    val tStart = if (firstMs > 0L && firstMs < endNow) {
+                        firstMs
+                    } else {
+                        (endNow - ((snap.size * 1000L) / SAMPLE_RATE)).coerceAtLeast(0L)
+                    }
                     npuExecutor.execute {
                         val spkIdx = if (snap.size >= SAMPLE_RATE / 2) {
                             tracker.classifyTurn(snap, allowNewSpeaker = true)
@@ -762,16 +790,17 @@ class VoiceRecorderService : Service() {
                         }
                     }
                 },
-                onFailure = { _ ->
+                onFailure = { reason ->
                     if (recording.get()) {
-                        _state.value = _state.value.copy(statusMessage = "Listening · $activeEngineTag")
+                        val prefix = if (reason.startsWith("Reconnecting")) "Reconnecting ElevenLabs · " else "Listening · "
+                        _state.value = _state.value.copy(statusMessage = "$prefix$activeEngineTag")
                     }
                 }
             ).takeIf { it.start() }
         } else {
             null
         }
-        val statusTag = if (elevenLabsClient != null) "ElevenLabs Scribe v2 Realtime" else activeEngineTag
+        val statusTag = if (elevenLabsClient != null) "ElevenLabs Scribe v2 (connecting…)" else activeEngineTag
         _state.value = _state.value.copy(statusMessage = "Listening · $statusTag")
         var inTurn = false
         var turnStartMs = 0L
@@ -1040,12 +1069,16 @@ class VoiceRecorderService : Service() {
                 currentElapsedMs = elapsed
 
                 if (paused.get()) {
+                    // Send a silent keepalive every ~4s while paused so ElevenLabs doesn't close for inactivity
+                    if (elevenLabsClient != null && elapsed - lastUiTickMs >= 4000L) {
+                        lastUiTickMs = elapsed
+                        elevenLabsClient.sendKeepaliveSilence()
+                    }
                     continue
                 }
 
                 // === PATH 0: ElevenLabs Scribe v2 Realtime WebSocket (~150ms live partials + VAD commits) ===
                 if (elevenLabsClient != null && elevenLabsClient.isHealthy) {
-                    appendTurn(chunk, read)
                     elevenLabsClient.sendPcm(chunk, read)
                     if (elapsed - lastUiTickMs >= 500L) {
                         lastUiTickMs = elapsed
@@ -1324,21 +1357,40 @@ class VoiceRecorderService : Service() {
             val speakerCount = finalSegments.map { it.speakerIndex }.distinct().size.coerceAtLeast(1)
             val titleTime = SimpleDateFormat("MMM d · HH:mm", Locale.US).format(Date(startTimeMs))
 
-            // 1. Save WAV immediately by streaming pcmFile (zero OOM even on 2-hour recordings!)
+            // 1. Save compressed M4A (hardware AAC, ~10x smaller than WAV) or WAV immediately
             val wavFile = File(dir, "$noteId.wav")
-            writeWavFromPcmFile(pcmFile, totalPcmBytes, wavFile)
+            val m4aFile = File(dir, "$noteId.m4a")
+            var audioFile: File
+            if (encodeM4aFromPcmFile(pcmFile, totalPcmBytes, m4aFile)) {
+                audioFile = m4aFile
+            } else {
+                writeWavFromPcmFile(pcmFile, totalPcmBytes, wavFile)
+                audioFile = wavFile
+            }
             pcmFile.delete()
 
-            // 1b. Post-recording ElevenLabs Scribe batch diarization (`diarize=true`) for crisp 3+ speaker separation
+            // 1b. Post-recording ElevenLabs Scribe v2 batch diarization (`diarize=true`) for crisp multi-speaker separation
             var resolvedSegments = finalSegments
-            if (elCfg.elevenLabsApiKey.isNotBlank() && durationMs >= 1500L) {
-                _state.value = _state.value.copy(statusMessage = "Diarizing speakers (ElevenLabs)…")
-                val diarized = ElevenLabsScribeClient.diarizeBatch(elCfg.elevenLabsApiKey, wavFile, speakerNames)
+            var usedElevenLabsBatch = false
+            if (elCfg.useElevenLabs && durationMs >= 1500L) {
+                _state.value = _state.value.copy(statusMessage = "Diarizing speakers (ElevenLabs v2)…")
+                val diarized = ElevenLabsScribeClient.diarizeBatch(
+                    apiKey = elCfg.elevenLabsApiKey,
+                    audioFile = audioFile,
+                    speakerNames = speakerNames,
+                    languageCode = elCfg.sttLanguage
+                )
                 if (!diarized.isNullOrEmpty()) {
                     resolvedSegments = diarized
+                    usedElevenLabsBatch = true
                 }
             }
             val resolvedSpeakerCount = resolvedSegments.map { it.speakerIndex }.distinct().size.coerceAtLeast(1)
+            val resolvedEngineLabel = when {
+                usedElevenLabsBatch -> "ElevenLabs Scribe v2 (diarized)"
+                elevenLabsClient != null && elevenLabsClient.isConnected -> "ElevenLabs Scribe v2 Realtime"
+                else -> activeEngineTag
+            }
 
             // 2. Persist .md + .json IMMEDIATELY so stopping ALWAYS guarantees the note is saved!
             var note = VoiceNote(
@@ -1346,56 +1398,25 @@ class VoiceRecorderService : Service() {
                 title = "Scribe Note · $titleTime",
                 createdAtMs = startTimeMs,
                 durationMs = durationMs,
-                audioPath = wavFile.absolutePath,
+                audioPath = audioFile.absolutePath,
                 markdownPath = File(dir, "$noteId.md").absolutePath,
                 jsonPath = File(dir, "$noteId.json").absolutePath,
-                engineUsed = if (elCfg.elevenLabsApiKey.isNotBlank()) "ElevenLabs Scribe (diarized)" else activeEngineTag,
+                engineUsed = resolvedEngineLabel,
                 speakerCount = resolvedSpeakerCount,
                 syncedToSpark = false,
                 segments = resolvedSegments
             )
             VoiceNoteStore.saveNote(this, note)
 
-            // 2b. Auto-sync finished voice note to Hindsight immediately if token is configured
-            if (elCfg.hindsightToken.isNotBlank()) {
-                val mdFile = File(note.markdownPath)
-                if (mdFile.isFile) {
-                    val mdBody = mdFile.readText()
-                    kotlinx.coroutines.runBlocking {
-                        HindsightSyncClient.syncNote(
-                            noteId = note.id,
-                            title = note.title,
-                            markdown = mdBody,
-                            isVoice = true,
-                            apiToken = elCfg.hindsightToken
-                        )
-                    }
+            // 3. Best-effort compress WAV -> MP3 only if we fell back to WAV above
+            if (audioFile == wavFile) {
+                val mp3File = File(dir, "$noteId.mp3")
+                if (encodeMp3ViaFfmpeg(wavFile, mp3File)) {
+                    wavFile.delete()
+                    audioFile = mp3File
+                    note = note.copy(audioPath = mp3File.absolutePath)
+                    VoiceNoteStore.saveNote(this, note)
                 }
-            }
-
-            // 3. Best-effort compress WAV -> MP3 (if ffmpeg available) and update note audioPath
-            val mp3File = File(dir, "$noteId.mp3")
-            if (encodeMp3ViaFfmpeg(wavFile, mp3File)) {
-                wavFile.delete()
-                note = note.copy(audioPath = mp3File.absolutePath)
-                VoiceNoteStore.saveNote(this, note)
-
-            // 2b. Auto-sync finished voice note to Hindsight immediately if token is configured
-            if (elCfg.hindsightToken.isNotBlank()) {
-                val mdFile = File(note.markdownPath)
-                if (mdFile.isFile) {
-                    val mdBody = mdFile.readText()
-                    kotlinx.coroutines.runBlocking {
-                        HindsightSyncClient.syncNote(
-                            noteId = note.id,
-                            title = note.title,
-                            markdown = mdBody,
-                            isVoice = true,
-                            apiToken = elCfg.hindsightToken
-                        )
-                    }
-                }
-            }
             }
 
             // 4. B) Post-recording full-note polish + auto-title & summary via Orb Router (builtin/fast)
@@ -1411,8 +1432,10 @@ class VoiceRecorderService : Service() {
                         engineUsed = "${note.engineUsed} · ${orbCfg.fastModel}"
                     )
                     VoiceNoteStore.saveNote(this, note)
+                }
+            }
 
-            // 2b. Auto-sync finished voice note to Hindsight immediately if token is configured
+            // 5. Auto-sync finished voice note to Hindsight once (after final polish/title)
             if (elCfg.hindsightToken.isNotBlank()) {
                 val mdFile = File(note.markdownPath)
                 if (mdFile.isFile) {
@@ -1428,13 +1451,11 @@ class VoiceRecorderService : Service() {
                     }
                 }
             }
-                }
-            }
 
             _state.value = RecorderState(
                 isRecording = false,
                 isProcessing = false,
-                statusMessage = "Saved ${note.title} ($speakerCount voice${if (speakerCount > 1) "s" else ""})",
+                statusMessage = "Saved ${note.title} ($resolvedSpeakerCount voice${if (resolvedSpeakerCount > 1) "s" else ""})",
                 speakerNames = speakerNames,
                 lastCompletedNoteId = noteId
             )
@@ -1506,6 +1527,85 @@ class VoiceRecorderService : Service() {
             rc == 0 && mp3Out.exists() && mp3Out.length() > 256
         } catch (_: Exception) {
             false
+        }
+    }
+
+    /** Streaming hardware AAC encoder from PCM file (zero OOM even on 2-hour recordings). */
+    private fun encodeM4aFromPcmFile(pcmFile: File, pcmBytesLen: Long, outFile: File): Boolean {
+        if (!pcmFile.isFile || pcmBytesLen < 1000L) return false
+        var codec: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        return try {
+            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 96000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            codec.start()
+
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var trackIndex = -1
+            var muxerStarted = false
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var bytesReadTotal = 0L
+            val readBuf = ByteArray(16384)
+
+            java.io.BufferedInputStream(pcmFile.inputStream(), 65536).use { inp ->
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)!!
+                            inBuf.clear()
+                            val toRead = minOf(inBuf.remaining(), readBuf.size)
+                            val n = inp.read(readBuf, 0, toRead)
+                            if (n <= 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                inBuf.put(readBuf, 0, n)
+                                val ptsUs = (bytesReadTotal / 2L) * 1_000_000L / SAMPLE_RATE
+                                codec.queueInputBuffer(inIdx, 0, n, ptsUs, 0)
+                                bytesReadTotal += n
+                            }
+                        }
+                    }
+
+                    val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            trackIndex = muxer.addTrack(codec.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
+                        }
+                        outIdx >= 0 -> {
+                            val outBuf = codec.getOutputBuffer(outIdx)!!
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0 && muxerStarted) {
+                                outBuf.position(info.offset)
+                                outBuf.limit(info.offset + info.size)
+                                muxer.writeSampleData(trackIndex, outBuf, info)
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                outputDone = true
+                            }
+                        }
+                    }
+                }
+            }
+            outFile.exists() && outFile.length() > 512
+        } catch (e: Exception) {
+            Log.w("OrbVoice", "Hardware M4A encode failed: ${e.message}")
+            outFile.delete()
+            false
+        } finally {
+            try { codec?.stop(); codec?.release() } catch (_: Exception) {}
+            try { muxer?.stop(); muxer?.release() } catch (_: Exception) {}
         }
     }
 

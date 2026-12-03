@@ -52,7 +52,7 @@ def transcribe_elevenlabs_diarize(wav_path: Path) -> Optional[list[dict[str, Any
             f"{value}\r\n".encode("utf-8")
         )
 
-    add_field("model_id", "scribe_v1")
+    add_field("model_id", "scribe_v2")
     add_field("diarize", "true")
     add_field("timestamps_granularity", "word")
 
@@ -95,11 +95,15 @@ def transcribe_elevenlabs_diarize(wav_path: Path) -> Optional[list[dict[str, Any
     buf: list[str] = []
 
     def flush() -> None:
+        nonlocal cur_spk, cur_start, cur_end
         txt = "".join(buf).strip()
         if txt and cur_spk is not None:
             label = speaker_map.setdefault(cur_spk, f"Speaker {len(speaker_map) + 1}")
-            segments.append({"speaker": label, "text": txt, "start": cur_start, "end": cur_end})
+            segments.append({"speaker": label, "text": txt, "start": cur_start, "end": max(cur_end, cur_start + 0.1)})
         buf.clear()
+        cur_spk = None
+        cur_start = 0.0
+        cur_end = 0.0
 
     for w in words:
         wtype = w.get("type", "word")
@@ -107,17 +111,21 @@ def transcribe_elevenlabs_diarize(wav_path: Path) -> Optional[list[dict[str, Any
             continue
         spk = (w.get("speaker_id") or "speaker_0").strip() or "speaker_0"
         s = float(w.get("start") or 0.0)
-        e = float(w.get("end") or 0.0)
-        if wtype == "word" and cur_spk is not None and cur_spk != spk:
-            flush()
-            cur_spk = spk
-            cur_start = s
-        elif cur_spk is None and wtype == "word":
-            cur_spk = spk
-            cur_start = s
-        if e > cur_end:
-            cur_end = e
-        buf.append(w.get("text") or "")
+        e = max(float(w.get("end") or 0.0), s)
+        if wtype == "word":
+            speaker_changed = cur_spk is not None and cur_spk != spk
+            long_gap = cur_spk is not None and cur_end > 0.0 and (s - cur_end) > 6.0
+            if speaker_changed or long_gap:
+                flush()
+            if cur_spk is None:
+                cur_spk = spk
+                cur_start = s
+                cur_end = e
+            elif e > cur_end:
+                cur_end = e
+            buf.append(w.get("text") or "")
+        elif cur_spk is not None:
+            buf.append(w.get("text") or "")
     flush()
     return segments or None
 

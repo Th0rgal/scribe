@@ -20,15 +20,30 @@ data class OrbRouterConfig(
     val translateLangB: String = "French",
     val localAsrModel: String = LocalAsrEngine.AsrModel.PARAKEET_NPU.id,
     val hindsightToken: String = "",
-    val elevenLabsApiKey: String = ""
+    val elevenLabsApiKey: String = "",
+    val sttProvider: String = STT_AUTO,
+    val sttLanguage: String = ""
 ) {
     val isConfigured: Boolean get() = baseUrl.isNotBlank() && apiKey.isNotBlank()
+    val useElevenLabs: Boolean get() = sttProvider != STT_LOCAL && elevenLabsApiKey.isNotBlank()
 
     companion object {
+        const val STT_AUTO = "auto"
+        const val STT_ELEVENLABS = "elevenlabs"
+        const val STT_LOCAL = "local"
         const val DEFAULT_BASE_URL = "https://orbrouter.thomas.md/v1"
         const val DEFAULT_FAST_MODEL = "builtin/fast"
         const val DEFAULT_DEEP_MODEL = "builtin/smart"
         val SUPPORTED_LANGUAGES = listOf("English", "French", "Portuguese", "Spanish", "German", "Italian")
+        val STT_LANGUAGES = listOf(
+            "" to "Auto",
+            "fr" to "FR",
+            "en" to "EN",
+            "pt" to "PT",
+            "es" to "ES",
+            "de" to "DE",
+            "it" to "IT"
+        )
 
         fun load(context: Context): OrbRouterConfig {
             val prefs = context.getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE)
@@ -44,7 +59,9 @@ data class OrbRouterConfig(
                 localAsrModel = prefs.getString("local_asr_model", LocalAsrEngine.AsrModel.PARAKEET_NPU.id)
                     ?: LocalAsrEngine.AsrModel.PARAKEET_NPU.id,
                 hindsightToken = prefs.getString("hindsight_token", "") ?: "",
-                elevenLabsApiKey = prefs.getString("elevenlabs_api_key", "") ?: ""
+                elevenLabsApiKey = prefs.getString("elevenlabs_api_key", "") ?: "",
+                sttProvider = prefs.getString("stt_provider", STT_AUTO) ?: STT_AUTO,
+                sttLanguage = prefs.getString("stt_language", "") ?: ""
             )
         }
 
@@ -61,6 +78,8 @@ data class OrbRouterConfig(
                 .putString("local_asr_model", cfg.localAsrModel.trim().ifEmpty { LocalAsrEngine.AsrModel.PARAKEET_NPU.id })
                 .putString("hindsight_token", cfg.hindsightToken.trim())
                 .putString("elevenlabs_api_key", cfg.elevenLabsApiKey.trim())
+                .putString("stt_provider", cfg.sttProvider.trim().ifEmpty { STT_AUTO })
+                .putString("stt_language", cfg.sttLanguage.trim())
                 .apply()
         }
     }
