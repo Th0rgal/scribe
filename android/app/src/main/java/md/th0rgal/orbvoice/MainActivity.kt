@@ -158,6 +158,14 @@ class MainActivity : ComponentActivity() {
         // Pre-warm Hexagon V79 NPU speaker engine + local ASR model in background (16 GB RAM)
         // so tapping Record starts capture instantaneously (< 50ms)!
         ScribeEnginePool.prewarmAsync(this)
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val testSecs = intent?.getIntExtra("debug_record_test_secs", 0) ?: 0
+        if (isDebuggable && testSecs in 2..30) {
+            VoiceRecorderService.startRecording(this)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                VoiceRecorderService.stopRecording(this)
+            }, testSecs * 1000L)
+        }
 
         setContent {
             val prefs = remember { getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE) }
@@ -199,7 +207,6 @@ class MainActivity : ComponentActivity() {
 
 private enum class VoiceTab(val label: String) {
     LIVE("Record"),
-    TRANSLATE("Translate"),
     NOTES("Notes")
 }
 
@@ -294,7 +301,7 @@ private fun OrbVoiceApp(
     }
     LaunchedEffect(recState.isRecording) {
         if (recState.isRecording) {
-            activeTab = if (recState.isTranslateMode) VoiceTab.TRANSLATE else VoiceTab.LIVE
+            activeTab = VoiceTab.LIVE
         }
     }
     LaunchedEffect(recState.lastCompletedNoteId) {
@@ -302,13 +309,7 @@ private fun OrbVoiceApp(
     }
 
     fun startActiveModeCapture() {
-        val isTrans = activeTab == VoiceTab.TRANSLATE
-        VoiceRecorderService.startRecording(
-            context = context,
-            translateMode = isTrans,
-            langA = orbCfg.translateLangA,
-            langB = orbCfg.translateLangB
-        )
+        VoiceRecorderService.startRecording(context = context)
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -339,13 +340,6 @@ private fun OrbVoiceApp(
         } else {
             startActiveModeCapture()
         }
-    }
-
-    fun updateTranslatePair(langA: String, langB: String) {
-        val updated = orbCfg.copy(translateLangA = langA, translateLangB = langB)
-        OrbRouterConfig.save(context, updated)
-        orbCfg = updated
-        ScribeEnginePool.prewarmAsync(context)
     }
 
     fun shareFile(path: String, mimeType: String, title: String) {
@@ -422,7 +416,7 @@ private fun OrbVoiceApp(
                     },
                     onOpenSettings = { showSettings = true }
                 )
-            } else if (!isCoverScreen && activeTab == VoiceTab.NOTES) {
+            } else if (activeTab == VoiceTab.NOTES) {
                 val curEdit = editingNote
                 if (curEdit != null) {
                     ScribeNoteEditorScreen(
@@ -473,15 +467,24 @@ private fun OrbVoiceApp(
                                 it.summary.lowercase().contains(q)
                         }
                     }
+                    val activeSttLabel = if (orbCfg.useElevenLabs) {
+                        "ElevenLabs Scribe v2"
+                    } else {
+                        LocalAsrEngine.AsrModel.fromId(orbCfg.localAsrModel).label
+                    }
                     ScribeNotesListScreen(
                         notes = filtered,
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
                         onSelectNote = { note ->
-                            editingNote = note
-                            editTitle = note.title
-                            editBody = File(note.markdownPath).takeIf { it.exists() }?.readText()
-                                ?: note.segments.joinToString("\n\n") { it.text }
+                            if (note.audioPath.isNotBlank()) {
+                                selectedNote = note
+                            } else {
+                                editingNote = note
+                                editTitle = note.title
+                                editBody = File(note.markdownPath).takeIf { it.exists() }?.readText()
+                                    ?: note.segments.joinToString("\n\n") { it.text }
+                            }
                         },
                         onNewTextNote = {
                             val id = VoiceNoteStore.newNoteId()
@@ -506,9 +509,12 @@ private fun OrbVoiceApp(
                             activeTab = VoiceTab.LIVE
                             toggleRecord()
                         },
-                        onOpenTranslateMode = { activeTab = VoiceTab.TRANSLATE },
+                        onOpenSettings = { showSettings = true },
                         onToggleTheme = onToggleTheme,
-                        isDark = isDarkTheme
+                        isDark = isDarkTheme,
+                        isCoverScreen = isCoverScreen,
+                        cameraSafeEndPadding = cameraSafeEndPadding,
+                        activeSttLabel = activeSttLabel
                     )
                 }
             } else {
@@ -520,9 +526,6 @@ private fun OrbVoiceApp(
                     isCoverScreen = isCoverScreen,
                     keepScreenOn = keepScreenOn,
                     isDarkTheme = isDarkTheme,
-                    translateLangA = orbCfg.translateLangA,
-                    translateLangB = orbCfg.translateLangB,
-                    onUpdateTranslatePair = ::updateTranslatePair,
                     onToggleTheme = onToggleTheme,
                     onToggleKeepScreenOn = ::toggleKeepScreenOn,
                     onSelectTab = { activeTab = it },
@@ -565,19 +568,12 @@ private fun OrbVoiceApp(
                 )
             }
 
-            // Razr 60 Ultra Cover-Screen Left-Aligned Floating Pill Dock (tucked left of twin cameras)
-            if (isCoverScreen) {
+            // Razr 60 Ultra Cover-Screen Live Recording Dock (unified pill style, left of twin cameras)
+            if (isCoverScreen && activeTab == VoiceTab.LIVE) {
                 CoverScreenVoiceDock(
                     recState = recState,
-                    activeTab = activeTab,
                     onToggleRecord = ::toggleRecord,
-                    onToggleTab = {
-                        activeTab = when (activeTab) {
-                            VoiceTab.LIVE -> VoiceTab.TRANSLATE
-                            VoiceTab.TRANSLATE -> VoiceTab.NOTES
-                            VoiceTab.NOTES -> VoiceTab.LIVE
-                        }
-                    },
+                    onShowNotes = { activeTab = VoiceTab.NOTES },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
@@ -988,28 +984,27 @@ private fun DynamicIslandRecordingPill(
 @Composable
 private fun CoverScreenVoiceDock(
     recState: RecorderState,
-    activeTab: VoiceTab,
     onToggleRecord: () -> Unit,
-    onToggleTab: () -> Unit,
+    onShowNotes: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Surface(
         color = OrbSurface,
-        shape = RoundedCornerShape(14.dp),
+        shape = CircleShape,
         border = BorderStroke(1.dp, if (recState.isRecording) OrbRed.copy(alpha = 0.6f) else OrbBorder),
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (recState.isRecording) OrbRed else OrbFgStrong)
+                    .clip(CircleShape)
+                    .background(if (recState.isRecording) OrbRed else OrbBlue)
                     .clickable(enabled = !recState.isProcessing, onClick = onToggleRecord)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Row(
@@ -1017,40 +1012,28 @@ private fun CoverScreenVoiceDock(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Icon(
-                        imageVector = when {
-                            recState.isRecording -> Icons.Rounded.Stop
-                            activeTab == VoiceTab.TRANSLATE -> Icons.Rounded.Translate
-                            else -> Icons.Rounded.Mic
-                        },
+                        imageVector = if (recState.isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
                         contentDescription = null,
                         tint = if (recState.isRecording) OrbFgStrong else OrbBg,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = when {
-                            recState.isRecording -> VoiceNoteStore.formatTimestamp(recState.elapsedMs)
-                            activeTab == VoiceTab.TRANSLATE -> "Trans"
-                            else -> "Rec"
-                        },
-                        style = MaterialTheme.typography.labelMedium,
+                        text = if (recState.isRecording) VoiceNoteStore.formatTimestamp(recState.elapsedMs) else "Record",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = if (recState.isRecording) OrbFgStrong else OrbBg
                     )
                 }
             }
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(OrbSurfaceHover)
-                    .border(1.dp, OrbBorder, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onToggleTab)
-                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .clip(CircleShape)
+                    .background(OrbBg)
+                    .border(1.dp, OrbBorder, CircleShape)
+                    .clickable(onClick = onShowNotes)
+                    .padding(horizontal = 11.dp, vertical = 7.dp)
             ) {
                 Text(
-                    text = when (activeTab) {
-                        VoiceTab.LIVE -> "Notes"
-                        VoiceTab.TRANSLATE -> "Notes"
-                        VoiceTab.NOTES -> "Live"
-                    },
+                    text = "Notes",
                     style = MaterialTheme.typography.labelMedium,
                     color = OrbFgStrong
                 )
@@ -1068,9 +1051,6 @@ private fun PhoneAndCoverBody(
     isCoverScreen: Boolean,
     keepScreenOn: Boolean,
     isDarkTheme: Boolean,
-    translateLangA: String,
-    translateLangB: String,
-    onUpdateTranslatePair: (String, String) -> Unit,
     onToggleTheme: () -> Unit,
     onToggleKeepScreenOn: () -> Unit,
     onSelectTab: (VoiceTab) -> Unit,
@@ -1115,16 +1095,7 @@ private fun PhoneAndCoverBody(
             Spacer(modifier = Modifier.height(10.dp))
         }
 
-        if (activeTab == VoiceTab.TRANSLATE) {
-            TranslateLangBar(
-                langA = translateLangA,
-                langB = translateLangB,
-                onUpdate = onUpdateTranslatePair
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-
-        if (activeTab == VoiceTab.LIVE || activeTab == VoiceTab.TRANSLATE) {
+        if (activeTab == VoiceTab.LIVE) {
             LiveTranscriptStream(
                 recState = recState,
                 bottomPadding = if (isCoverScreen) 78.dp else 16.dp,
@@ -1138,69 +1109,6 @@ private fun PhoneAndCoverBody(
                 onSelectNote = onSelectNote,
                 modifier = Modifier.fillMaxWidth().weight(1f)
             )
-        }
-    }
-}
-
-@Composable
-private fun TranslateLangBar(
-    langA: String,
-    langB: String,
-    onUpdate: (String, String) -> Unit
-) {
-    val langs = OrbRouterConfig.SUPPORTED_LANGUAGES
-    fun nextLang(cur: String, other: String): String {
-        val idx = langs.indexOf(cur).coerceAtLeast(0)
-        for (offset in 1..langs.size) {
-            val cand = langs[(idx + offset) % langs.size]
-            if (cand != other) return cand
-        }
-        return cur
-    }
-    Surface(
-        color = OrbSurface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, OrbBlue.copy(alpha = 0.35f)),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(OrbSurfaceHover)
-                    .clickable { onUpdate(nextLang(langA, langB), langB) }
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(langA, style = MaterialTheme.typography.labelLarge, color = OrbFgStrong)
-            }
-            Box(
-                modifier = Modifier
-                    .padding(horizontal = 8.dp)
-                    .size(30.dp)
-                    .clip(CircleShape)
-                    .background(OrbBlue.copy(alpha = 0.16f))
-                    .clickable { onUpdate(langB, langA) },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.SwapHoriz, "Swap languages", tint = OrbBlue, modifier = Modifier.size(16.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(OrbSurfaceHover)
-                    .clickable { onUpdate(langA, nextLang(langB, langA)) }
-                    .padding(vertical = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(langB, style = MaterialTheme.typography.labelLarge, color = OrbFgStrong)
-            }
         }
     }
 }
@@ -2472,37 +2380,6 @@ private fun SettingsModalSheet(
             ) {
                 Text("Live rolling autocorrect while recording", style = MaterialTheme.typography.bodySmall, color = OrbFgStrong)
                 Switch(checked = livePolishDraft, onCheckedChange = { livePolishDraft = it })
-            }
-            Text(
-                text = "AUTO-TRANSLATE TARGET (RECORD MODE)",
-                fontSize = 11.sp,
-                letterSpacing = 0.8.sp,
-                color = OrbFgSubtle
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                val options = listOf("" to "Off") + OrbRouterConfig.SUPPORTED_LANGUAGES.take(4).map { it to it.take(2).uppercase() }
-                options.forEach { (value, shortLabel) ->
-                    val selected = autoTranslateDraft.equals(value, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) OrbBlue.copy(alpha = 0.22f) else OrbBg)
-                            .border(1.dp, if (selected) OrbBlue else OrbBorder, RoundedCornerShape(8.dp))
-                            .clickable { autoTranslateDraft = value }
-                            .padding(vertical = 7.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = shortLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (selected) OrbBlue else OrbFgMuted
-                        )
-                    }
-                }
             }
 
             HorizontalDivider(color = OrbBorder)

@@ -31,16 +31,15 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WbSunny
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.ui.unit.Dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,8 +61,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Apple Notes-inspired, Orb-styled note list for Scribe mobile.
- * Translate is intentionally tucked inside the overflow menu rather than primary chrome.
+ * Unified Apple Notes-inspired, Orb-styled note list for Scribe mobile (both main screen & Razr cover screen).
  */
 @Composable
 fun ScribeNotesListScreen(
@@ -73,11 +71,13 @@ fun ScribeNotesListScreen(
     onSelectNote: (VoiceNote) -> Unit,
     onNewTextNote: () -> Unit,
     onStartVoiceNote: () -> Unit,
-    onOpenTranslateMode: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleTheme: () -> Unit,
-    isDark: Boolean
+    isDark: Boolean,
+    isCoverScreen: Boolean = false,
+    cameraSafeEndPadding: Dp = 20.dp,
+    activeSttLabel: String = "ElevenLabs Scribe v2"
 ) {
-    var menuOpen by remember { mutableStateOf(false) }
     val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
     Column(
@@ -87,104 +87,107 @@ fun ScribeNotesListScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Header (Apple Notes style)
+        // Unified Top Header (main screen + Razr cover screen)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
+                .padding(
+                    horizontal = if (isCoverScreen) 14.dp else 20.dp,
+                    vertical = if (isCoverScreen) 8.dp else 14.dp
+                ),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Notes",
+                    text = "Scribe",
                     color = OrbFgStrong,
                     fontFamily = OrbSansFont,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 28.sp,
+                    fontSize = if (isCoverScreen) 20.sp else 28.sp,
                     letterSpacing = (-0.6).sp
                 )
                 Text(
-                    text = "${notes.size} notes · synced to thomas/scribe",
+                    text = "${notes.size} notes · $activeSttLabel",
                     color = OrbFgMuted,
                     fontFamily = OrbSansFont,
-                    fontSize = 12.sp
+                    fontSize = if (isCoverScreen) 11.sp else 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onToggleTheme) {
+            IconButton(
+                onClick = onToggleTheme,
+                modifier = Modifier.size(if (isCoverScreen) 34.dp else 40.dp)
+            ) {
                 Icon(
                     imageVector = if (isDark) Icons.Rounded.WbSunny else Icons.Rounded.DarkMode,
                     contentDescription = "Toggle Theme",
-                    tint = OrbFgMuted
+                    tint = OrbFgMuted,
+                    modifier = Modifier.size(if (isCoverScreen) 18.dp else 20.dp)
                 )
             }
-            Box {
-                IconButton(onClick = { menuOpen = true }) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = "More",
-                        tint = OrbFgMuted
-                    )
-                }
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false }
-                ) {
-                    DropdownMenuItem(
-                        text = { Text("Live Translate Mode") },
-                        onClick = {
-                            menuOpen = false
-                            onOpenTranslateMode()
-                        }
-                    )
-                }
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.size(if (isCoverScreen) 34.dp else 40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = "Settings",
+                    tint = OrbFgMuted,
+                    modifier = Modifier.size(if (isCoverScreen) 18.dp else 20.dp)
+                )
             }
         }
 
-        // Search pill
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(OrbSurface)
-                .border(1.dp, OrbBorder, RoundedCornerShape(12.dp))
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = null,
-                tint = OrbFgSubtle,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            BasicTextField(
-                value = searchQuery,
-                onValueChange = onSearchChange,
-                singleLine = true,
-                textStyle = TextStyle(
-                    color = OrbFgStrong,
-                    fontFamily = OrbSansFont,
-                    fontSize = 14.sp
-                ),
-                cursorBrush = SolidColor(OrbBlue),
-                modifier = Modifier.weight(1f),
-                decorationBox = { inner ->
-                    if (searchQuery.isEmpty()) {
-                        Text("Search notes...", color = OrbFgSubtle, fontSize = 14.sp)
+        // Search pill (compact on cover screen)
+        if (!isCoverScreen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(OrbSurface)
+                    .border(1.dp, OrbBorder, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = OrbFgSubtle,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                BasicTextField(
+                    value = searchQuery,
+                    onValueChange = onSearchChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = OrbFgStrong,
+                        fontFamily = OrbSansFont,
+                        fontSize = 14.sp
+                    ),
+                    cursorBrush = SolidColor(OrbBlue),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        if (searchQuery.isEmpty()) {
+                            Text("Search notes...", color = OrbFgSubtle, fontSize = 14.sp)
+                        }
+                        inner()
                     }
-                    inner()
-                }
-            )
+                )
+            }
+            Spacer(Modifier.height(8.dp))
         }
-
-        Spacer(Modifier.height(8.dp))
 
         // Grouped Apple Notes list
         LazyColumn(
             modifier = Modifier.weight(1f),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(
+                horizontal = if (isCoverScreen) 12.dp else 16.dp,
+                vertical = if (isCoverScreen) 4.dp else 6.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (isCoverScreen) 6.dp else 8.dp)
         ) {
             items(notes, key = { it.id }) { note ->
                 val preview = note.summary.ifBlank {
@@ -248,14 +251,19 @@ fun ScribeNotesListScreen(
             }
         }
 
-        // Bottom Apple Notes toolbar
+        // Unified bottom toolbar (camera-safe on Razr cover screen!)
         HorizontalDivider(color = OrbBorder)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(OrbBg)
-                .padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(
+                    start = if (isCoverScreen) 12.dp else 20.dp,
+                    end = if (isCoverScreen) cameraSafeEndPadding else 20.dp,
+                    top = if (isCoverScreen) 8.dp else 12.dp,
+                    bottom = if (isCoverScreen) 8.dp else 12.dp
+                ),
+            horizontalArrangement = if (isCoverScreen) Arrangement.spacedBy(8.dp) else Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -264,12 +272,20 @@ fun ScribeNotesListScreen(
                     .background(OrbSurface)
                     .border(1.dp, OrbBorder, CircleShape)
                     .clickable { onStartVoiceNote() }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(
+                        horizontal = if (isCoverScreen) 12.dp else 16.dp,
+                        vertical = if (isCoverScreen) 8.dp else 10.dp
+                    ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Mic, contentDescription = "Voice Note", tint = OrbBlue, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Mic, contentDescription = "Record", tint = OrbBlue, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Voice Note", color = OrbFgStrong, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    if (isCoverScreen) "Record" else "Voice Note",
+                    color = OrbFgStrong,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
             }
 
             Row(
@@ -277,12 +293,20 @@ fun ScribeNotesListScreen(
                     .clip(CircleShape)
                     .background(OrbBlue)
                     .clickable { onNewTextNote() }
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                    .padding(
+                        horizontal = if (isCoverScreen) 12.dp else 18.dp,
+                        vertical = if (isCoverScreen) 8.dp else 10.dp
+                    ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "New Note", tint = OrbBg, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Add, contentDescription = "New Note", tint = OrbBg, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("New Note", color = OrbBg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (isCoverScreen) "Note" else "New Note",
+                    color = OrbBg,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
     }

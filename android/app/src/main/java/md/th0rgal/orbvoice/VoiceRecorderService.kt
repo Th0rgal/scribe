@@ -585,14 +585,25 @@ class VoiceRecorderService : Service() {
         val preferredAsr = LocalAsrEngine.AsrModel.fromId(orbCfgInit.localAsrModel)
         val cohereLangHint = ScribeEnginePool.resolveLanguageHint(orbCfgInit)
 
-        _state.value = _state.value.copy(statusMessage = "Warming Hexagon V79 NPU + ${preferredAsr.label}…")
-        val warm = ScribeEnginePool.acquire(this, orbCfgInit.localAsrModel, cohereLangHint)
-        val neuralEngine = warm.speaker
-        val localAsr = warm.asr
-        val sparkOnline = if (localAsr == null) NpuTranscriptionEngine.probeSparkReachable(sparkAsrUrl) else false
-        if (localAsr == null && !sparkOnline) {
-            // Fallback to on-device Google SODA only if no local ASR is installed and Spark isn't reachable
-            startOnDeviceSpeechRecognizer()
+        val neuralEngine: SpeakerDiarizer.NeuralSpeakerEngine?
+        val localAsr: LocalAsrEngine?
+        val sparkOnline: Boolean
+        if (orbCfgInit.useElevenLabs) {
+            // Fast path: ElevenLabs Scribe v2 is primary — only warm lightweight Hexagon NPU speaker diarizer!
+            _state.value = _state.value.copy(statusMessage = "Connecting ElevenLabs Scribe v2…")
+            neuralEngine = ScribeEnginePool.acquireSpeakerOnly(this)
+            localAsr = null
+            sparkOnline = false
+        } else {
+            _state.value = _state.value.copy(statusMessage = "Warming Hexagon V79 NPU + ${preferredAsr.label}…")
+            val warm = ScribeEnginePool.acquire(this, orbCfgInit.localAsrModel, cohereLangHint)
+            neuralEngine = warm.speaker
+            localAsr = warm.asr
+            sparkOnline = if (localAsr == null) NpuTranscriptionEngine.probeSparkReachable(sparkAsrUrl) else false
+            if (localAsr == null && !sparkOnline) {
+                // Fallback to on-device Google SODA only if no local ASR is installed and Spark isn't reachable
+                startOnDeviceSpeechRecognizer()
+            }
         }
 
         val noteId = VoiceNoteStore.newNoteId()
@@ -666,11 +677,8 @@ class VoiceRecorderService : Service() {
             }
         }
 
-        // ElevenLabs Scribe v2 Realtime WebSocket STT (with auto-reconnect + seamless local NPU fallback)
-        val elCfg = OrbRouterConfig.load(this)
-        val elPreviewTranslateInFlight = AtomicBoolean(false)
-        var elLastPreviewTranslateMs = 0L
-        var elLastPreviewTranslatedText = ""
+        // ElevenLabs Scribe v2 Realtime WebSocket STT (with auto-reconnect + zero hot-path overhead)
+        val elCfg = orbCfgInit
         val elFirstPartialMs = java.util.concurrent.atomic.AtomicLong(0L)
         val elevenLabsClient: ElevenLabsScribeClient? = if (elCfg.useElevenLabs) {
             ElevenLabsScribeClient(
@@ -689,35 +697,6 @@ class VoiceRecorderService : Service() {
                     val nowMs = System.currentTimeMillis() - startTimeMs
                     elFirstPartialMs.compareAndSet(0L, nowMs)
                     _state.value = _state.value.copy(partialText = text)
-                    val orbCfgPrev = OrbRouterConfig.load(this)
-                    val wantLiveTx = translateModeActive || orbCfgPrev.autoTranslateTarget.isNotBlank()
-                    if (wantLiveTx &&
-                        text.length >= 4 &&
-                        text != elLastPreviewTranslatedText &&
-                        orbCfgPrev.isConfigured &&
-                        nowMs - elLastPreviewTranslateMs >= 400L &&
-                        elPreviewTranslateInFlight.compareAndSet(false, true)
-                    ) {
-                        elLastPreviewTranslateMs = nowMs
-                        elLastPreviewTranslatedText = text
-                        val bidirA = if (translateModeActive) translateLangA else null
-                        val bidirB = if (translateModeActive) translateLangB else null
-                        llmExecutor.execute {
-                            try {
-                                val tx = OrbRouterClient.translatePreviewFast(
-                                    cfg = orbCfgPrev,
-                                    partialText = text,
-                                    bidirectionalLangA = bidirA,
-                                    bidirectionalLangB = bidirB
-                                ).orEmpty().trim()
-                                if (tx.isNotBlank() && recording.get() && _state.value.partialText.isNotBlank()) {
-                                    _state.value = _state.value.copy(partialTranslation = tx)
-                                }
-                            } finally {
-                                elPreviewTranslateInFlight.set(false)
-                            }
-                        }
-                    }
                 },
                 onCommitted = { text ->
                     if (!recording.get()) return@ElevenLabsScribeClient
