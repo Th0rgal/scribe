@@ -39,6 +39,7 @@
             android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.OrbVoice">
             <meta-data
                 android:name="moto_cli_fullscreen_mode"

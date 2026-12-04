@@ -32,11 +32,17 @@ data class VoiceNote(
     val speakerCount: Int,
     val syncedToSpark: Boolean = false,
     val summary: String = "",
-    val segments: List<TranscriptSegment> = emptyList()
-)
+    val segments: List<TranscriptSegment> = emptyList(),
+    val body: String = "",
+    val updatedAtMs: Long = createdAtMs
+) {
+    val isTextNote: Boolean
+        get() = engineUsed == "text" || (audioPath.isBlank() && segments.isEmpty() && durationMs == 0L)
+}
 
 object VoiceNoteStore {
     const val PUBLIC_SUBDIR = "Documents/OrbVoice"
+    private val ioLock = Any()
 
     fun notesDir(context: Context): File {
         // Prefer public /sdcard/Documents/OrbVoice (accessible from Android Files, Google Drive,
@@ -78,47 +84,174 @@ object VoiceNoteStore {
         return String.format(Locale.US, "%02d:%02d", mins, secs)
     }
 
-    fun saveNote(context: Context, note: VoiceNote) {
-        val mdContent = renderMarkdown(note)
-        File(note.markdownPath).writeText(mdContent)
+    fun extractSummary(body: String): String {
+        val firstLine = body.lineSequence()
+            .map { it.trim() }
+            .firstOrNull { it.isNotEmpty() && !it.startsWith("---") }
+            .orEmpty()
+        return firstLine
+            .removePrefix("# ")
+            .removePrefix("## ")
+            .removePrefix("### ")
+            .removePrefix("- [ ] ")
+            .removePrefix("- [x] ")
+            .removePrefix("- ")
+            .removePrefix("* ")
+            .removePrefix("> ")
+            .trim()
+            .take(140)
+    }
 
-        val root = JSONObject().apply {
-            put("id", note.id)
-            put("title", note.title)
-            put("created_at_ms", note.createdAtMs)
-            put("duration_ms", note.durationMs)
-            put("audio_path", note.audioPath)
-            put("markdown_path", note.markdownPath)
-            put("engine_used", note.engineUsed)
-            put("speaker_count", note.speakerCount)
-            put("synced_to_spark", note.syncedToSpark)
-            put("summary", note.summary)
-            val segs = JSONArray()
-            for (s in note.segments) {
-                segs.put(JSONObject().apply {
-                    put("speaker_index", s.speakerIndex)
-                    put("speaker_name", s.speakerName)
-                    put("start_ms", s.startMs)
-                    put("end_ms", s.endMs)
-                    put("text", s.text)
-                    if (s.translatedText.isNotBlank()) put("translated_text", s.translatedText)
-                })
+    private fun writeTextAtomic(file: File, content: String) {
+        file.parentFile?.mkdirs()
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        try {
+            tmp.writeText(content)
+            if (!tmp.renameTo(file)) {
+                file.writeText(content)
+                tmp.delete()
             }
-            put("segments", segs)
+        } catch (_: Exception) {
+            try { tmp.delete() } catch (_: Exception) {}
+            file.writeText(content)
         }
-        File(note.jsonPath).writeText(root.toString(2))
+    }
 
-        // Mirror transcript & audio to public MediaStore Documents/OrbVoice if saved in app-private dir
-        val publicRoot = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-            "OrbVoice"
-        )
-        if (!File(note.markdownPath).absolutePath.startsWith(publicRoot.absolutePath)) {
-            exportToMediaStore(context, File(note.markdownPath), "text/markdown")
-            val af = File(note.audioPath)
-            if (af.exists()) {
-                val mime = if (af.extension.equals("mp3", true)) "audio/mpeg" else "audio/mp4"
-                exportToMediaStore(context, af, mime)
+    fun renderTextNoteMarkdown(note: VoiceNote): String {
+        val cleanTitle = note.title.trim()
+        val cleanBody = note.body
+        return when {
+            cleanTitle.isNotBlank() && cleanBody.isNotBlank() -> "# $cleanTitle\n\n$cleanBody"
+            cleanTitle.isNotBlank() -> "# $cleanTitle\n"
+            else -> cleanBody
+        }
+    }
+
+    /**
+     * Loads clean (title, body) for a plain text note, transparently stripping any legacy
+     * voice-note YAML frontmatter (`recorded_at:`, etc.) that older versions wrote by mistake.
+     */
+    fun loadTextNoteContent(note: VoiceNote): Pair<String, String> {
+        var title = note.title
+        var body = note.body
+
+        if (body.isEmpty()) {
+            val mdFile = File(note.markdownPath)
+            if (mdFile.exists()) {
+                val raw = try { mdFile.readText() } catch (_: Exception) { "" }
+                body = stripLegacyVoiceFrontmatter(raw, title)
+            }
+        } else {
+            body = stripLegacyVoiceFrontmatter(body, title)
+        }
+
+        // Recover notes where the user accidentally typed multiline content into the old multiline title field
+        if (title.contains('\n')) {
+            val lines = title.lines()
+            val firstLine = lines.first().trim().removePrefix("# ").trim()
+            val rest = lines.drop(1).joinToString("\n").trim()
+            title = firstLine
+            if (rest.isNotBlank()) {
+                body = if (body.isBlank()) rest else "$rest\n\n$body"
+            }
+        } else {
+            title = title.trim().removePrefix("# ").trim()
+        }
+
+        return title to body
+    }
+
+    private fun stripLegacyVoiceFrontmatter(raw: String, title: String): String {
+        var text = raw.replace("\r\n", "\n")
+        // Detect legacy corrupted voice-note frontmatter block
+        if (text.startsWith("---\n") && text.contains("\nrecorded_at:")) {
+            val endIdx = text.indexOf("\n---\n", startIndex = 4)
+            if (endIdx != -1) {
+                text = text.substring(endIdx + 5).trimStart('\n')
+            }
+            // Strip legacy generated "# <title>" + "> ..." + "*(No speech segments detected)*"
+            text = text.replace("*(No speech segments detected)*", "").trim()
+            val trimmedTitle = title.trim()
+            if (trimmedTitle.isNotEmpty() && text.startsWith("# $trimmedTitle")) {
+                text = text.removePrefix("# $trimmedTitle").trimStart('\n')
+            }
+            // If what remains is only a legacy `> ---` quoted frontmatter excerpt, discard it
+            if (text.startsWith("> ---\n") && text.contains("id: \"")) {
+                return ""
+            }
+            return text.trim()
+        }
+
+        // Clean plain-text markdown format: "# <title>\n\n<body>"
+        val cleanTitle = title.trim().removePrefix("# ").trim()
+        if (cleanTitle.isNotEmpty()) {
+            val headingPrefix = "# $cleanTitle\n\n"
+            val headingPrefixSingle = "# $cleanTitle\n"
+            when {
+                text.startsWith(headingPrefix) -> return text.removePrefix(headingPrefix)
+                text.startsWith(headingPrefixSingle) -> return text.removePrefix(headingPrefixSingle)
+                text.trim() == "# $cleanTitle" -> return ""
+            }
+        }
+        return text
+    }
+
+    fun saveNote(context: Context, note: VoiceNote) {
+        synchronized(ioLock) {
+            val isText = note.isTextNote
+            val mdContent = if (isText) renderTextNoteMarkdown(note) else renderMarkdown(note)
+            writeTextAtomic(File(note.markdownPath), mdContent)
+
+            val computedSummary = if (isText) {
+                extractSummary(note.body).ifBlank { note.summary }
+            } else {
+                note.summary
+            }
+
+            val root = JSONObject().apply {
+                put("id", note.id)
+                put("title", note.title)
+                put("created_at_ms", note.createdAtMs)
+                put("updated_at_ms", note.updatedAtMs)
+                put("duration_ms", note.durationMs)
+                put("audio_path", note.audioPath)
+                put("markdown_path", note.markdownPath)
+                put("engine_used", note.engineUsed)
+                put("speaker_count", note.speakerCount)
+                put("synced_to_spark", note.syncedToSpark)
+                put("summary", computedSummary)
+                if (isText) {
+                    put("body", note.body)
+                }
+                val segs = JSONArray()
+                for (s in note.segments) {
+                    segs.put(JSONObject().apply {
+                        put("speaker_index", s.speakerIndex)
+                        put("speaker_name", s.speakerName)
+                        put("start_ms", s.startMs)
+                        put("end_ms", s.endMs)
+                        put("text", s.text)
+                        if (s.translatedText.isNotBlank()) put("translated_text", s.translatedText)
+                    })
+                }
+                put("segments", segs)
+            }
+            writeTextAtomic(File(note.jsonPath), root.toString(2))
+
+            // Mirror transcript & audio to public MediaStore Documents/OrbVoice only for voice notes in app-private dir
+            if (!isText) {
+                val publicRoot = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+                    "OrbVoice"
+                )
+                if (!File(note.markdownPath).absolutePath.startsWith(publicRoot.absolutePath)) {
+                    exportToMediaStore(context, File(note.markdownPath), "text/markdown")
+                    val af = File(note.audioPath)
+                    if (af.exists()) {
+                        val mime = if (af.extension.equals("mp3", true)) "audio/mpeg" else "audio/mp4"
+                        exportToMediaStore(context, af, mime)
+                    }
+                }
             }
         }
     }
@@ -177,7 +310,6 @@ object VoiceNoteStore {
     fun loadAllNotes(context: Context): List<VoiceNote> {
         val dir = notesDir(context)
         val jsonFiles = dir.listFiles { f -> f.isFile && f.extension == "json" }
-            ?.sortedByDescending { it.name }
             .orEmpty()
 
         return jsonFiles.mapNotNull { jf ->
@@ -198,24 +330,42 @@ object VoiceNoteStore {
                         )
                     )
                 }
+                val createdAt = obj.optLong("created_at_ms", jf.lastModified())
+                val updatedAt = obj.optLong("updated_at_ms", createdAt)
+                val rawTitle = obj.optString("title", jf.nameWithoutExtension)
+                val rawBody = obj.optString("body", "")
+                val rawSummary = obj.optString("summary", "")
+                val engineUsed = obj.optString("engine_used", "NPU")
+                val audioPath = obj.optString("audio_path", "")
+                val mdPath = obj.optString("markdown_path", File(dir, "${jf.nameWithoutExtension}.md").absolutePath)
+
+                val isText = engineUsed == "text" || (audioPath.isBlank() && segs.isEmpty() && obj.optLong("duration_ms", 0L) == 0L)
+                val displaySummary = if (isText && rawSummary.startsWith("---\n")) {
+                    extractSummary(rawBody)
+                } else {
+                    rawSummary
+                }
+
                 VoiceNote(
                     id = obj.optString("id", jf.nameWithoutExtension),
-                    title = obj.optString("title", jf.nameWithoutExtension),
-                    createdAtMs = obj.optLong("created_at_ms", jf.lastModified()),
+                    title = rawTitle,
+                    createdAtMs = createdAt,
                     durationMs = obj.optLong("duration_ms", 0L),
-                    audioPath = obj.optString("audio_path", ""),
-                    markdownPath = obj.optString("markdown_path", File(dir, "${jf.nameWithoutExtension}.md").absolutePath),
+                    audioPath = audioPath,
+                    markdownPath = mdPath,
                     jsonPath = jf.absolutePath,
-                    engineUsed = obj.optString("engine_used", "NPU"),
+                    engineUsed = engineUsed,
                     speakerCount = obj.optInt("speaker_count", segs.map { it.speakerIndex }.distinct().size.coerceAtLeast(1)),
                     syncedToSpark = obj.optBoolean("synced_to_spark", false),
-                    summary = obj.optString("summary", ""),
-                    segments = segs
+                    summary = displaySummary,
+                    segments = segs,
+                    body = rawBody,
+                    updatedAtMs = updatedAt
                 )
             } catch (_: Exception) {
                 null
             }
-        }
+        }.sortedByDescending { maxOf(it.createdAtMs, it.updatedAtMs) }
     }
 
     fun renameSpeaker(context: Context, note: VoiceNote, speakerIndex: Int, newName: String): VoiceNote {
@@ -223,14 +373,15 @@ object VoiceNoteStore {
             segments = note.segments.map { seg ->
                 if (seg.speakerIndex == speakerIndex) seg.copy(speakerName = newName.trim().ifBlank { seg.speakerName })
                 else seg
-            }
+            },
+            updatedAtMs = System.currentTimeMillis()
         )
         saveNote(context, updated)
         return updated
     }
 
     fun deleteNote(note: VoiceNote) {
-        try { File(note.audioPath).delete() } catch (_: Exception) {}
+        try { if (note.audioPath.isNotBlank()) File(note.audioPath).delete() } catch (_: Exception) {}
         try { File(note.markdownPath).delete() } catch (_: Exception) {}
         try { File(note.jsonPath).delete() } catch (_: Exception) {}
     }

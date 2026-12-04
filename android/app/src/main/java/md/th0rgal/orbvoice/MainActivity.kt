@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -128,6 +129,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -229,8 +231,10 @@ private fun OrbVoiceApp(
     var activeTab by remember { mutableStateOf(VoiceTab.NOTES) }
     var searchQuery by remember { mutableStateOf("") }
     var editingNote by remember { mutableStateOf<VoiceNote?>(null) }
+    var editingIsNew by remember { mutableStateOf(false) }
     var editTitle by remember { mutableStateOf("") }
     var editBody by remember { mutableStateOf("") }
+    var editDirty by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var islandExpanded by remember { mutableStateOf(false) }
 
@@ -419,43 +423,123 @@ private fun OrbVoiceApp(
             } else if (activeTab == VoiceTab.NOTES) {
                 val curEdit = editingNote
                 if (curEdit != null) {
+                    fun buildUpdatedNote(base: VoiceNote, titleStr: String, bodyStr: String): VoiceNote {
+                        val cleanTitle = titleStr.trim()
+                        return base.copy(
+                            title = cleanTitle.ifBlank { "Untitled Note" },
+                            body = bodyStr,
+                            summary = VoiceNoteStore.extractSummary(bodyStr),
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+
+                    fun flushAndCloseEditor() {
+                        val base = editingNote
+                        val t = editTitle
+                        val b = editBody
+                        val wasNew = editingIsNew
+                        val dirty = editDirty
+                        editingNote = null
+                        editingIsNew = false
+                        editDirty = false
+                        if (base != null) {
+                            if (wasNew && t.isBlank() && b.isBlank()) {
+                                reloadNotes()
+                            } else if (dirty || !File(base.jsonPath).exists()) {
+                                val updated = buildUpdatedNote(base, t, b)
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        VoiceNoteStore.saveNote(context, updated)
+                                    }
+                                    reloadNotes()
+                                    val md = VoiceNoteStore.renderTextNoteMarkdown(updated)
+                                    if (md.isNotBlank() && orbCfg.hindsightToken.isNotBlank()) {
+                                        val res = HindsightSyncClient.syncNote(
+                                            noteId = updated.id,
+                                            title = updated.title,
+                                            markdown = md,
+                                            isVoice = false,
+                                            apiToken = orbCfg.hindsightToken
+                                        )
+                                        if (res.ok && !updated.syncedToSpark) {
+                                            withContext(Dispatchers.IO) {
+                                                VoiceNoteStore.saveNote(context, updated.copy(syncedToSpark = true))
+                                            }
+                                            reloadNotes()
+                                        }
+                                    }
+                                }
+                            } else {
+                                reloadNotes()
+                            }
+                        }
+                    }
+
+                    BackHandler {
+                        flushAndCloseEditor()
+                    }
+
+                    // Debounced auto-save to disk (250ms) and Hindsight sync (2.5s) — never races per keystroke
+                    LaunchedEffect(curEdit.id, editTitle, editBody, editDirty) {
+                        if (!editDirty) return@LaunchedEffect
+                        if (editingIsNew && editTitle.isBlank() && editBody.isBlank()) return@LaunchedEffect
+                        delay(250)
+                        val updated = buildUpdatedNote(curEdit, editTitle, editBody)
+                        withContext(Dispatchers.IO) {
+                            VoiceNoteStore.saveNote(context, updated)
+                        }
+                        editingNote = updated
+                        editingIsNew = false
+                        editDirty = false
+
+                        val md = VoiceNoteStore.renderTextNoteMarkdown(updated)
+                        if (md.isNotBlank() && orbCfg.hindsightToken.isNotBlank()) {
+                            delay(2200)
+                            val res = HindsightSyncClient.syncNote(
+                                noteId = updated.id,
+                                title = updated.title,
+                                markdown = md,
+                                isVoice = false,
+                                apiToken = orbCfg.hindsightToken
+                            )
+                            if (res.ok && !updated.syncedToSpark) {
+                                val synced = updated.copy(syncedToSpark = true)
+                                withContext(Dispatchers.IO) {
+                                    VoiceNoteStore.saveNote(context, synced)
+                                }
+                                if (editingNote?.id == synced.id) {
+                                    editingNote = synced
+                                }
+                            }
+                        }
+                    }
+
                     ScribeNoteEditorScreen(
+                        noteId = curEdit.id,
                         title = editTitle,
                         body = editBody,
+                        isNewNote = editingIsNew,
                         isSynced = curEdit.syncedToSpark,
+                        isSaved = !editDirty,
                         onTitleChange = { t ->
                             editTitle = t
-                            val updated = curEdit.copy(title = t, summary = editBody.take(140))
-                            editingNote = updated
-                            scope.launch(Dispatchers.IO) {
-                                VoiceNoteStore.saveNote(context, updated)
-                                HindsightSyncClient.syncNote(
-                                    noteId = updated.id,
-                                    title = t,
-                                    markdown = "# $t\n\n$editBody",
-                                    isVoice = updated.audioPath.isNotBlank(),
-                                    apiToken = orbCfg.hindsightToken
-                                )
-                            }
+                            editDirty = true
                         },
                         onBodyChange = { b ->
                             editBody = b
-                            val updated = curEdit.copy(title = editTitle, summary = b.take(140))
-                            editingNote = updated
-                            scope.launch(Dispatchers.IO) {
-                                VoiceNoteStore.saveNote(context, updated)
-                                HindsightSyncClient.syncNote(
-                                    noteId = updated.id,
-                                    title = editTitle,
-                                    markdown = "# $editTitle\n\n$b",
-                                    isVoice = updated.audioPath.isNotBlank(),
-                                    apiToken = orbCfg.hindsightToken
-                                )
-                            }
+                            editDirty = true
                         },
-                        onBack = {
+                        onBack = { flushAndCloseEditor() },
+                        onDelete = {
+                            val toDelete = curEdit
                             editingNote = null
-                            reloadNotes()
+                            editingIsNew = false
+                            editDirty = false
+                            scope.launch {
+                                withContext(Dispatchers.IO) { VoiceNoteStore.deleteNote(toDelete) }
+                                reloadNotes()
+                                showNotice("Deleted ${toDelete.title}")
+                            }
                         }
                     )
                 } else {
@@ -464,7 +548,8 @@ private fun OrbVoiceApp(
                         if (q.isEmpty()) notes
                         else notes.filter {
                             it.title.lowercase().contains(q) ||
-                                it.summary.lowercase().contains(q)
+                                it.summary.lowercase().contains(q) ||
+                                it.body.lowercase().contains(q)
                         }
                     }
                     val activeSttLabel = if (orbCfg.useElevenLabs) {
@@ -480,30 +565,37 @@ private fun OrbVoiceApp(
                             if (note.audioPath.isNotBlank()) {
                                 selectedNote = note
                             } else {
-                                editingNote = note
-                                editTitle = note.title
-                                editBody = File(note.markdownPath).takeIf { it.exists() }?.readText()
-                                    ?: note.segments.joinToString("\n\n") { it.text }
+                                val (cleanTitle, cleanBody) = VoiceNoteStore.loadTextNoteContent(note)
+                                editingNote = note.copy(title = cleanTitle.ifBlank { note.title }, body = cleanBody)
+                                editingIsNew = false
+                                editTitle = if (cleanTitle == "Untitled Note") "" else cleanTitle
+                                editBody = cleanBody
+                                editDirty = false
                             }
                         },
                         onNewTextNote = {
                             val id = VoiceNoteStore.newNoteId()
                             val dir = VoiceNoteStore.notesDir(context)
+                            val now = System.currentTimeMillis()
                             val fresh = VoiceNote(
                                 id = id,
-                                title = "Untitled Note",
-                                createdAtMs = System.currentTimeMillis(),
+                                title = "",
+                                createdAtMs = now,
                                 durationMs = 0L,
                                 audioPath = "",
                                 markdownPath = File(dir, "$id.md").absolutePath,
                                 jsonPath = File(dir, "$id.json").absolutePath,
                                 engineUsed = "text",
                                 speakerCount = 0,
-                                syncedToSpark = false
+                                syncedToSpark = false,
+                                body = "",
+                                updatedAtMs = now
                             )
                             editingNote = fresh
+                            editingIsNew = true
                             editTitle = ""
                             editBody = ""
+                            editDirty = false
                         },
                         onStartVoiceNote = {
                             activeTab = VoiceTab.LIVE
