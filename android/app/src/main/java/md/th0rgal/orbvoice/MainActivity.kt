@@ -242,6 +242,8 @@ private fun OrbVoiceApp(
     var renameTarget by remember { mutableStateOf<Pair<VoiceNote?, Int>?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var syncingNoteId by remember { mutableStateOf<String?>(null) }
+    var isSyncingAll by remember { mutableStateOf(false) }
+    var lastSyncAllMs by remember { mutableLongStateOf(0L) }
     var deepPolishingNoteId by remember { mutableStateOf<String?>(null) }
     var orbCfg by remember { mutableStateOf(OrbRouterConfig.load(context)) }
     var knownVoices by remember { mutableStateOf<List<VoiceprintProfile>>(emptyList()) }
@@ -296,12 +298,90 @@ private fun OrbVoiceApp(
         showNotice(if (keepScreenOn) "Screen will stay awake while recording" else "Screen can sleep (recording continues)")
     }
 
+    fun syncAllWithHindsight(manual: Boolean = false) {
+        val token = orbCfg.hindsightToken.trim()
+        if (token.isBlank()) {
+            if (manual) showNotice("Configure Hindsight API token in Settings")
+            return
+        }
+        if (isSyncingAll) return
+        isSyncingAll = true
+        scope.launch {
+            var pulled = 0
+            var pushed = 0
+            try {
+                val remotes = HindsightSyncClient.pullNotes(apiToken = token)
+                pulled = withContext(Dispatchers.IO) {
+                    VoiceNoteStore.mergeRemoteNotes(context, remotes)
+                }
+                val currentLocal = withContext(Dispatchers.IO) {
+                    VoiceNoteStore.loadAllNotes(context)
+                }
+                for (n in currentLocal) {
+                    if (n.syncedToSpark) continue
+                    val md = if (n.isTextNote) {
+                        val (t, b) = VoiceNoteStore.loadTextNoteContent(n)
+                        VoiceNoteStore.renderTextNoteMarkdown(n.copy(title = t.ifBlank { n.title }, body = b))
+                    } else {
+                        VoiceNoteStore.renderMarkdown(n)
+                    }
+                    if (md.isBlank() || HindsightSyncClient.isPrivate(md)) continue
+                    val res = HindsightSyncClient.syncNote(
+                        noteId = n.id,
+                        title = n.title,
+                        markdown = md,
+                        isVoice = !n.isTextNote,
+                        apiToken = token,
+                        documentId = n.hindsightDocId.ifBlank { null }
+                    )
+                    if (res.ok) {
+                        withContext(Dispatchers.IO) {
+                            VoiceNoteStore.saveNote(
+                                context,
+                                n.copy(
+                                    syncedToSpark = true,
+                                    hindsightDocId = res.documentId,
+                                    syncedContentHash = HindsightSyncClient.sha256(md)
+                                )
+                            )
+                        }
+                        pushed++
+                    }
+                }
+                lastSyncAllMs = System.currentTimeMillis()
+                reloadNotes()
+                if (manual) {
+                    showNotice(
+                        when {
+                            pulled == 0 && pushed == 0 -> "Hindsight up to date"
+                            else -> "Synced · ↓$pulled pulled · ↑$pushed pushed"
+                        }
+                    )
+                }
+            } catch (e: Exception) {
+                if (manual) showNotice("Sync failed: ${e.message ?: "error"}")
+            } finally {
+                isSyncingAll = false
+            }
+        }
+    }
+
     LaunchedEffect(Unit) {
         reloadNotes()
         reloadKnownVoices()
     }
+    LaunchedEffect(orbCfg.hindsightToken) {
+        if (orbCfg.hindsightToken.isNotBlank()) {
+            syncAllWithHindsight(manual = false)
+        }
+    }
     LaunchedEffect(activeTab) {
-        if (activeTab == VoiceTab.NOTES) reloadNotes()
+        if (activeTab == VoiceTab.NOTES) {
+            reloadNotes()
+            if (orbCfg.hindsightToken.isNotBlank() && System.currentTimeMillis() - lastSyncAllMs > 30_000L) {
+                syncAllWithHindsight(manual = false)
+            }
+        }
     }
     LaunchedEffect(recState.isRecording) {
         if (recState.isRecording) {
@@ -459,11 +539,19 @@ private fun OrbVoiceApp(
                                             title = updated.title,
                                             markdown = md,
                                             isVoice = false,
-                                            apiToken = orbCfg.hindsightToken
+                                            apiToken = orbCfg.hindsightToken,
+                                            documentId = updated.hindsightDocId.ifBlank { null }
                                         )
-                                        if (res.ok && !updated.syncedToSpark) {
+                                        if (res.ok) {
                                             withContext(Dispatchers.IO) {
-                                                VoiceNoteStore.saveNote(context, updated.copy(syncedToSpark = true))
+                                                VoiceNoteStore.saveNote(
+                                                    context,
+                                                    updated.copy(
+                                                        syncedToSpark = true,
+                                                        hindsightDocId = res.documentId,
+                                                        syncedContentHash = HindsightSyncClient.sha256(md)
+                                                    )
+                                                )
                                             }
                                             reloadNotes()
                                         }
@@ -500,10 +588,15 @@ private fun OrbVoiceApp(
                                 title = updated.title,
                                 markdown = md,
                                 isVoice = false,
-                                apiToken = orbCfg.hindsightToken
+                                apiToken = orbCfg.hindsightToken,
+                                documentId = updated.hindsightDocId.ifBlank { null }
                             )
-                            if (res.ok && !updated.syncedToSpark) {
-                                val synced = updated.copy(syncedToSpark = true)
+                            if (res.ok) {
+                                val synced = updated.copy(
+                                    syncedToSpark = true,
+                                    hindsightDocId = res.documentId,
+                                    syncedContentHash = HindsightSyncClient.sha256(md)
+                                )
                                 withContext(Dispatchers.IO) {
                                     VoiceNoteStore.saveNote(context, synced)
                                 }
@@ -603,6 +696,8 @@ private fun OrbVoiceApp(
                         },
                         onOpenSettings = { showSettings = true },
                         onToggleTheme = onToggleTheme,
+                        onSyncNow = { syncAllWithHindsight(manual = true) },
+                        isSyncing = isSyncingAll,
                         isDark = isDarkTheme,
                         isCoverScreen = isCoverScreen,
                         cameraSafeEndPadding = cameraSafeEndPadding,
@@ -785,19 +880,49 @@ private fun OrbVoiceApp(
             onSyncSpark = {
                 syncingNoteId = note.id
                 scope.launch {
-                    val res = withContext(Dispatchers.IO) {
-                        NpuTranscriptionEngine.syncToSparkMemory(note, sparkMemUrl)
-                    }
-                    syncingNoteId = null
-                    res.fold(
-                        onSuccess = {
-                            val updated = note.copy(syncedToSpark = true)
+                    val token = orbCfg.hindsightToken.trim()
+                    if (token.isNotBlank()) {
+                        val md = if (note.isTextNote) {
+                            VoiceNoteStore.renderTextNoteMarkdown(note)
+                        } else {
+                            VoiceNoteStore.renderMarkdown(note)
+                        }
+                        val res = HindsightSyncClient.syncNote(
+                            noteId = note.id,
+                            title = note.title,
+                            markdown = md,
+                            isVoice = !note.isTextNote,
+                            apiToken = token,
+                            documentId = note.hindsightDocId.ifBlank { null }
+                        )
+                        syncingNoteId = null
+                        if (res.ok) {
+                            val updated = note.copy(
+                                syncedToSpark = true,
+                                hindsightDocId = res.documentId,
+                                syncedContentHash = HindsightSyncClient.sha256(md)
+                            )
                             withContext(Dispatchers.IO) { VoiceNoteStore.saveNote(context, updated) }
                             reloadNotes()
-                            showNotice("Synced to DGX Spark Memory")
-                        },
-                        onFailure = { err -> showNotice("Spark sync failed: ${err.message}") }
-                    )
+                            showNotice("Synced to Hindsight (${res.documentId})")
+                        } else {
+                            showNotice("Hindsight sync failed: ${res.error ?: "error"}")
+                        }
+                    } else {
+                        val res = withContext(Dispatchers.IO) {
+                            NpuTranscriptionEngine.syncToSparkMemory(note, sparkMemUrl)
+                        }
+                        syncingNoteId = null
+                        res.fold(
+                            onSuccess = {
+                                val updated = note.copy(syncedToSpark = true)
+                                withContext(Dispatchers.IO) { VoiceNoteStore.saveNote(context, updated) }
+                                reloadNotes()
+                                showNotice("Synced to DGX Spark Memory")
+                            },
+                            onFailure = { err -> showNotice("Spark sync failed: ${err.message}") }
+                        )
+                    }
                 }
             },
             onDelete = {

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.AlertDialog
@@ -94,6 +95,8 @@ fun ScribeNotesListScreen(
     onStartVoiceNote: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleTheme: () -> Unit,
+    onSyncNow: () -> Unit = {},
+    isSyncing: Boolean = false,
     isDark: Boolean,
     isCoverScreen: Boolean = false,
     cameraSafeEndPadding: Dp = 20.dp,
@@ -134,6 +137,18 @@ fun ScribeNotesListScreen(
                     fontSize = if (isCoverScreen) 11.sp else 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(
+                onClick = onSyncNow,
+                enabled = !isSyncing,
+                modifier = Modifier.size(if (isCoverScreen) 34.dp else 40.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Sync,
+                    contentDescription = "Sync Hindsight",
+                    tint = if (isSyncing) OrbGreen else OrbFgMuted,
+                    modifier = Modifier.size(if (isCoverScreen) 18.dp else 20.dp)
                 )
             }
             IconButton(

@@ -1430,14 +1430,23 @@ class VoiceRecorderService : Service() {
                 val mdFile = File(note.markdownPath)
                 if (mdFile.isFile) {
                     val mdBody = mdFile.readText()
-                    kotlinx.coroutines.runBlocking {
+                    val syncRes = kotlinx.coroutines.runBlocking {
                         HindsightSyncClient.syncNote(
                             noteId = note.id,
                             title = note.title,
                             markdown = mdBody,
                             isVoice = true,
-                            apiToken = elCfg.hindsightToken
+                            apiToken = elCfg.hindsightToken,
+                            documentId = note.hindsightDocId.ifBlank { null }
                         )
+                    }
+                    if (syncRes.ok) {
+                        note = note.copy(
+                            syncedToSpark = true,
+                            hindsightDocId = syncRes.documentId,
+                            syncedContentHash = HindsightSyncClient.sha256(mdBody)
+                        )
+                        VoiceNoteStore.saveNote(this, note)
                     }
                 }
             }

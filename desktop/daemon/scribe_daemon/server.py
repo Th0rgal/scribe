@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .copilot import run_copilot_chat, undo_last_copilot_edit
-from .hindsight_sync import HindsightNoteSyncer
+from .hindsight_sync import HindsightNoteSyncer, resolve_hindsight_token
 from .recorder import DesktopRecorder
 from .store import NoteStore
 
@@ -51,7 +51,13 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
             qs = parse_qs(parsed.query)
 
             if path == "/api/health":
-                self._send_json({"ok": True, "bank": syncer.bank_id, "folder": syncer.folder_prefix})
+                self._send_json({
+                    "ok": True,
+                    "bank": syncer.bank_id,
+                    "folder": syncer.folder_prefix,
+                    "hindsight_configured": bool(resolve_hindsight_token()),
+                    "last_sync": syncer.last_sync_status,
+                })
                 return
             if path == "/api/notes":
                 q = (qs.get("q") or [""])[0]
@@ -340,21 +346,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 return
 
             if parsed.path == "/api/sync":
-                pull_res = syncer.pull_notes(store)
-                pushed = 0
-                for meta in store.list_notes():
-                    if not meta["synced"]:
-                        note = store.read_note(meta["rel_path"])
-                        res = syncer.sync_note(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
-                        if res.get("status") == "synced":
-                            store.mark_synced(note["rel_path"], res["content_hash"], res["document_id"], res["synced_at"])
-                            pushed += 1
-                self._send_json({
-                    "synced": pushed,
-                    "pulled": pull_res["pulled"],
-                    "bank": syncer.bank_id,
-                    "folder": syncer.folder_prefix,
-                })
+                self._send_json(syncer.sync_all(store))
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -410,5 +402,19 @@ def run_server(port: int = 47921) -> None:
     store = NoteStore(notes_dir, state_db)
     syncer = HindsightNoteSyncer()
     recorder = DesktopRecorder(notes_dir)
+
+    sync_interval = int(os.environ.get("SCRIBE_SYNC_INTERVAL_SECS") or "60")
+    if sync_interval > 0:
+        def _bg_sync_loop() -> None:
+            time.sleep(2.0)
+            while True:
+                try:
+                    syncer.sync_all(store)
+                except Exception:
+                    pass
+                time.sleep(sync_interval)
+
+        threading.Thread(target=_bg_sync_loop, daemon=True, name="scribe-hindsight-sync").start()
+
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(store, syncer, ui_dir, recorder))
     httpd.serve_forever()

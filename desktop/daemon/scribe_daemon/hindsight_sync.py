@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
+import threading
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -22,6 +24,14 @@ def resolve_hindsight_token() -> Optional[str]:
             tok = Path(p).read_text(encoding="utf-8").strip()
             if tok:
                 return tok
+    for candidate in (
+        Path.home() / ".config" / "scribe" / "hindsight_api_key",
+        Path.home() / ".config" / "orb" / "hindsight_api_key",
+    ):
+        if candidate.is_file():
+            tok = candidate.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
     return None
 
 
@@ -37,6 +47,8 @@ class HindsightNoteSyncer:
         self.api_url = (api_url or os.environ.get("HINDSIGHT_API_URL") or "https://memory.thomas.md").rstrip("/")
         self.bank_id = (bank_id or os.environ.get("HINDSIGHT_BANK_ID") or "thomas").strip()
         self.folder_prefix = (folder_prefix or os.environ.get("SCRIBE_HINDSIGHT_FOLDER") or "scribe").strip().strip("/")
+        self._sync_lock = threading.Lock()
+        self.last_sync_status: dict[str, Any] = {}
 
     @staticmethod
     def content_hash(markdown: str) -> str:
@@ -138,42 +150,70 @@ class HindsightNoteSyncer:
             "remote": body,
         }
 
-    def list_remote_notes(self, limit: int = 200) -> list[dict[str, Any]]:
+    @staticmethod
+    def _quote_doc_path(doc_id: str) -> str:
+        # Preserve literal '/' separators because spark-memory's /v1 proxy forbids %2F.
+        return "/".join(urllib.parse.quote(seg, safe="") for seg in doc_id.split("/"))
+
+    def list_remote_notes(self, page_size: int = 200) -> list[dict[str, Any]]:
         token = resolve_hindsight_token()
         if not token:
             return []
-        url = f"{self.api_url}/v1/default/banks/{urllib.parse.quote(self.bank_id)}/documents?limit={limit}"
-        req = urllib.request.Request(url, headers=self._headers(token), method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            return []
-        items = data.get("items") or data.get("documents") or (data if isinstance(data, list) else [])
+        prefix = f"{self.folder_prefix}/"
+        q_param = urllib.parse.quote(prefix, safe="")
         out: list[dict[str, Any]] = []
-        for item in items:
-            doc_id = str(item.get("id") or item.get("document_id") or "")
-            rel = self.rel_path_from_doc_id(doc_id)
-            if rel:
-                out.append({"document_id": doc_id, "rel_path": rel, "raw": item})
+        seen: set[str] = set()
+        offset = 0
+        while True:
+            url = (
+                f"{self.api_url}/v1/default/banks/{urllib.parse.quote(self.bank_id)}/documents"
+                f"?q={q_param}&limit={page_size}&offset={offset}"
+            )
+            req = urllib.request.Request(url, headers=self._headers(token), method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:
+                print(f"[scribe-sync] list_remote_notes failed at offset={offset}: {exc}", file=sys.stderr, flush=True)
+                break
+            items = data.get("items") or data.get("documents") or (data if isinstance(data, list) else [])
+            if not items:
+                break
+            for item in items:
+                doc_id = str(item.get("id") or item.get("document_id") or "")
+                if not doc_id or doc_id in seen:
+                    continue
+                seen.add(doc_id)
+                rel = self.rel_path_from_doc_id(doc_id)
+                if rel:
+                    out.append({"document_id": doc_id, "rel_path": rel, "raw": item})
+            total = data.get("total") if isinstance(data, dict) else None
+            offset += len(items)
+            if len(items) < page_size or (isinstance(total, int) and offset >= total):
+                break
         return out
 
     def fetch_remote_markdown(self, doc_id: str) -> Optional[str]:
         token = resolve_hindsight_token()
         if not token:
             return None
-        url = f"{self.api_url}/v1/default/banks/{urllib.parse.quote(self.bank_id)}/documents/{urllib.parse.quote(doc_id, safe='')}"
+        encoded_doc = self._quote_doc_path(doc_id)
+        url = f"{self.api_url}/v1/default/banks/{urllib.parse.quote(self.bank_id)}/documents/{encoded_doc}"
         req = urllib.request.Request(url, headers=self._headers(token), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-        except Exception:
+        except Exception as exc:
+            print(f"[scribe-sync] fetch_remote_markdown({doc_id}) failed: {exc}", file=sys.stderr, flush=True)
             return None
         return data.get("original_text") or data.get("content") or data.get("text")
 
     def pull_notes(self, store: Any) -> dict[str, Any]:
         """Pull newer or missing `scribe/*` notes from Hindsight `thomas` bank into local store."""
+        if not resolve_hindsight_token():
+            return {"pulled": 0, "bank": self.bank_id, "folder": self.folder_prefix, "status": "unconfigured"}
         pulled = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
         for item in self.list_remote_notes():
             rel = item["rel_path"]
             doc_id = item["document_id"]
@@ -185,13 +225,54 @@ class HindsightNoteSyncer:
                 local = store.read_note(rel)
                 local_hash = self.content_hash(local["markdown"])
                 if local_hash == remote_hash:
+                    if not local["synced"]:
+                        store.mark_synced(rel, remote_hash, doc_id, now_iso)
                     continue
-                # If local has unsynced edits, keep local unless remote differs from last synced hash
+                # If local has unsynced edits, keep local until pushed
                 if not local["synced"]:
                     continue
             except FileNotFoundError:
                 pass
             store.write_note(rel, remote_md)
-            store.mark_synced(rel, remote_hash, doc_id, datetime.now(timezone.utc).isoformat())
+            store.mark_synced(rel, remote_hash, doc_id, now_iso)
             pulled += 1
-        return {"pulled": pulled, "bank": self.bank_id, "folder": self.folder_prefix}
+        return {"pulled": pulled, "bank": self.bank_id, "folder": self.folder_prefix, "status": "ok"}
+
+    def sync_all(self, store: Any) -> dict[str, Any]:
+        """Serialized two-way sync (pull missing/newer remote notes, then push unsynced local notes)."""
+        if not resolve_hindsight_token():
+            res = {
+                "status": "unconfigured",
+                "synced": 0,
+                "pulled": 0,
+                "bank": self.bank_id,
+                "folder": self.folder_prefix,
+            }
+            self.last_sync_status = res
+            return res
+        with self._sync_lock:
+            pull_res = self.pull_notes(store)
+            pushed = 0
+            errors = 0
+            for meta in store.list_notes():
+                if not meta["synced"]:
+                    try:
+                        note = store.read_note(meta["rel_path"])
+                        res = self.sync_note(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
+                        if res.get("status") == "synced":
+                            store.mark_synced(note["rel_path"], res["content_hash"], res["document_id"], res["synced_at"])
+                            pushed += 1
+                    except Exception as exc:
+                        errors += 1
+                        print(f"[scribe-sync] push({meta['rel_path']}) failed: {exc}", file=sys.stderr, flush=True)
+            summary = {
+                "status": "ok" if errors == 0 else "partial",
+                "synced": pushed,
+                "pulled": pull_res.get("pulled", 0),
+                "errors": errors,
+                "bank": self.bank_id,
+                "folder": self.folder_prefix,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self.last_sync_status = summary
+            return summary

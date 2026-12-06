@@ -34,7 +34,9 @@ data class VoiceNote(
     val summary: String = "",
     val segments: List<TranscriptSegment> = emptyList(),
     val body: String = "",
-    val updatedAtMs: Long = createdAtMs
+    val updatedAtMs: Long = createdAtMs,
+    val hindsightDocId: String = "",
+    val syncedContentHash: String = ""
 ) {
     val isTextNote: Boolean
         get() = engineUsed == "text" || (audioPath.isBlank() && segments.isEmpty() && durationMs == 0L)
@@ -219,6 +221,8 @@ object VoiceNoteStore {
                 put("engine_used", note.engineUsed)
                 put("speaker_count", note.speakerCount)
                 put("synced_to_spark", note.syncedToSpark)
+                if (note.hindsightDocId.isNotBlank()) put("hindsight_doc_id", note.hindsightDocId)
+                if (note.syncedContentHash.isNotBlank()) put("synced_content_hash", note.syncedContentHash)
                 put("summary", computedSummary)
                 if (isText) {
                     put("body", note.body)
@@ -360,7 +364,9 @@ object VoiceNoteStore {
                     summary = displaySummary,
                     segments = segs,
                     body = rawBody,
-                    updatedAtMs = updatedAt
+                    updatedAtMs = updatedAt,
+                    hindsightDocId = obj.optString("hindsight_doc_id", ""),
+                    syncedContentHash = obj.optString("synced_content_hash", "")
                 )
             } catch (_: Exception) {
                 null
@@ -384,5 +390,119 @@ object VoiceNoteStore {
         try { if (note.audioPath.isNotBlank()) File(note.audioPath).delete() } catch (_: Exception) {}
         try { File(note.markdownPath).delete() } catch (_: Exception) {}
         try { File(note.jsonPath).delete() } catch (_: Exception) {}
+    }
+
+    private fun parseRemoteMarkdown(rawMarkdown: String, fallbackTitle: String): Pair<String, String> {
+        var text = rawMarkdown.replace("\r\n", "\n").trim()
+        var title = fallbackTitle.trim()
+        if (text.startsWith("---\n")) {
+            val endIdx = text.indexOf("\n---\n", startIndex = 4)
+            if (endIdx != -1) {
+                val fm = text.substring(4, endIdx)
+                for (line in fm.lines()) {
+                    val trimmed = line.trim()
+                    if (trimmed.startsWith("title:")) {
+                        val v = trimmed.removePrefix("title:").trim().trim('"', '\'')
+                        if (v.isNotBlank()) title = v
+                    }
+                }
+                text = text.substring(endIdx + 5).trimStart('\n')
+            }
+        }
+        val lines = text.lines()
+        val firstNonEmpty = lines.indexOfFirst { it.trim().isNotEmpty() }
+        if (firstNonEmpty >= 0 && lines[firstNonEmpty].trim().startsWith("# ")) {
+            val heading = lines[firstNonEmpty].trim().removePrefix("# ").trim()
+            if (heading.isNotBlank()) {
+                title = heading
+                val rest = lines.drop(firstNonEmpty + 1).joinToString("\n").trimStart('\n')
+                return title to rest
+            }
+        }
+        return title.ifBlank { "Untitled Note" } to text
+    }
+
+    /**
+     * Merges remote notes pulled from Hindsight (`scribe/`) into the local store without
+     * clobbering unsynced local edits or duplicating legacy `scribe/phone/<id>.md` notes.
+     */
+    fun mergeRemoteNotes(context: Context, remotes: List<HindsightSyncClient.RemoteNote>): Int {
+        if (remotes.isEmpty()) return 0
+        val dir = notesDir(context)
+        val existing = loadAllNotes(context)
+        val byDocId = existing.filter { it.hindsightDocId.isNotBlank() }.associateBy { it.hindsightDocId }
+        val byId = existing.associateBy { it.id }
+        var pulled = 0
+
+        for (remote in remotes) {
+            val phoneLegacyId = if (remote.relPath.startsWith("phone/")) {
+                remote.relPath.removePrefix("phone/").removeSuffix(".md")
+            } else {
+                null
+            }
+            val local = byDocId[remote.docId]
+                ?: byId[remote.id]
+                ?: phoneLegacyId?.let { byId[it] }
+
+            if (local == null) {
+                val (parsedTitle, parsedBody) = parseRemoteMarkdown(remote.markdown, remote.title)
+                val note = VoiceNote(
+                    id = remote.id,
+                    title = parsedTitle,
+                    createdAtMs = remote.updatedAtMs,
+                    durationMs = 0L,
+                    audioPath = "",
+                    markdownPath = File(dir, "${remote.id}.md").absolutePath,
+                    jsonPath = File(dir, "${remote.id}.json").absolutePath,
+                    engineUsed = "text",
+                    speakerCount = 0,
+                    syncedToSpark = true,
+                    summary = extractSummary(parsedBody),
+                    segments = emptyList(),
+                    body = parsedBody,
+                    updatedAtMs = remote.updatedAtMs,
+                    hindsightDocId = remote.docId,
+                    syncedContentHash = remote.contentHash
+                )
+                saveNote(context, note)
+                pulled++
+                continue
+            }
+
+            val localMd = if (local.isTextNote) renderTextNoteMarkdown(local) else renderMarkdown(local)
+            val localHash = HindsightSyncClient.sha256(localMd)
+            if (localHash == remote.contentHash) {
+                if (!local.syncedToSpark || local.hindsightDocId != remote.docId || local.syncedContentHash != remote.contentHash) {
+                    saveNote(
+                        context,
+                        local.copy(
+                            syncedToSpark = true,
+                            hindsightDocId = remote.docId,
+                            syncedContentHash = remote.contentHash
+                        )
+                    )
+                }
+                continue
+            }
+
+            // Only update local from remote when it's a text note with no unpushed local edits
+            val hasUnpushedLocalEdits = !local.syncedToSpark ||
+                (local.syncedContentHash.isNotBlank() && localHash != local.syncedContentHash)
+            if (local.isTextNote && !hasUnpushedLocalEdits) {
+                val (parsedTitle, parsedBody) = parseRemoteMarkdown(remote.markdown, remote.title)
+                val updated = local.copy(
+                    title = parsedTitle,
+                    body = parsedBody,
+                    summary = extractSummary(parsedBody),
+                    updatedAtMs = maxOf(local.updatedAtMs, remote.updatedAtMs),
+                    syncedToSpark = true,
+                    hindsightDocId = remote.docId,
+                    syncedContentHash = remote.contentHash
+                )
+                saveNote(context, updated)
+                pulled++
+            }
+        }
+        return pulled
     }
 }
