@@ -631,9 +631,12 @@ private fun OrbVoiceApp(
                 )
             }
 
-            // Dynamic Island Camera-Hugging Live Recording / Processing Pill (inner screen punch-hole)
+            // Dynamic Island Camera-Hugging Live Recording / Processing Pill:
+            // When Monolith Launcher is installed, Scribe publishes to Monolith's unified
+            // system-wide Dynamic Island API so there is only ONE consistent camera pill.
+            val useSystemIsland = remember { MonolithIslandBridge.isMonolithInstalled(context) }
             AnimatedVisibility(
-                visible = !isCoverScreen && (recState.isRecording || recState.isProcessing),
+                visible = !useSystemIsland && !isCoverScreen && (recState.isRecording || recState.isProcessing),
                 enter = fadeIn(animationSpec = tween(180)) + scaleIn(
                     initialScale = 0.72f,
                     transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
@@ -1022,17 +1025,20 @@ private fun DynamicIslandRecordingPill(
                     }
                 }
 
-                // Row 2: Extended-notification Murmure fluid 120 FPS waveform directly under the camera lens
-                MurmureFluidWaveform(
-                    barCount = 28,
-                    isProcessing = recState.isProcessing,
-                    isPaused = recState.isPaused,
-                    accentColor = activeColor,
-                    modifier = Modifier
-                        .width(islandContentWidth)
-                        .height(22.dp)
-                        .padding(bottom = 7.dp)
-                )
+                // Row 2: Extended-notification Murmure fluid 120 FPS waveform ONLY while actively recording
+                // (never shown when saving or paused)
+                if (!recState.isProcessing && !recState.isPaused) {
+                    MurmureFluidWaveform(
+                        barCount = 28,
+                        isProcessing = false,
+                        isPaused = false,
+                        accentColor = activeColor,
+                        modifier = Modifier
+                            .width(islandContentWidth)
+                            .height(22.dp)
+                            .padding(bottom = 7.dp)
+                    )
+                }
 
                 // Row 3 (Expanded): Quick actions below the waveform
                 if (expanded) {
@@ -1151,10 +1157,12 @@ private fun PhoneAndCoverBody(
     onRenameLiveSpeaker: (Int, String) -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val context = LocalContext.current
+    val useSystemIsland = remember { MonolithIslandBridge.isMonolithInstalled(context) }
     val topExtraPad by animateDpAsState(
         targetValue = when {
             isCoverScreen -> 8.dp
-            recState.isRecording || recState.isProcessing -> 38.dp
+            !useSystemIsland && (recState.isRecording || recState.isProcessing) -> 38.dp
             else -> 14.dp
         },
         label = "islandClearance"

@@ -150,6 +150,10 @@ class VoiceRecorderService : Service() {
             }
         }
 
+        fun currentWaveformLevel(): Float = synchronized(waveformLock) {
+            waveformEnvelope.coerceIn(0f, 1f)
+        }
+
         fun startRecording(
             context: Context,
             translateMode: Boolean = false,
@@ -351,6 +355,7 @@ class VoiceRecorderService : Service() {
             partialText = "",
             speakerNames = _state.value.speakerNames
         )
+        MonolithIslandBridge.publish(this, _state.value, 0f)
 
         workerThread = Thread(::captureAndStreamLoop, "orb-voice-capture").apply { start() }
     }
@@ -1176,10 +1181,12 @@ class VoiceRecorderService : Service() {
                     // independently at 60-120 FPS via VoiceRecorderService.copyWaveform() with zero recompositions!
                     if (elapsed - lastUiTickMs >= 500L) {
                         lastUiTickMs = elapsed
-                        _state.value = _state.value.copy(
+                        val nextState = _state.value.copy(
                             isRecording = true,
                             elapsedMs = elapsed
                         )
+                        _state.value = nextState
+                        MonolithIslandBridge.publish(this, nextState, currentWaveformLevel())
                     }
                     continue
                 }
@@ -1282,10 +1289,12 @@ class VoiceRecorderService : Service() {
 
                 if (elapsed - lastUiTickMs >= 500L) {
                     lastUiTickMs = elapsed
-                    _state.value = _state.value.copy(
+                    val nextState = _state.value.copy(
                         isRecording = true,
                         elapsedMs = elapsed
                     )
+                    _state.value = nextState
+                    MonolithIslandBridge.publish(this, nextState, currentWaveformLevel())
                 }
             }
         } finally {
@@ -1306,13 +1315,15 @@ class VoiceRecorderService : Service() {
         }
 
         val durationMs = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(100L)
-        _state.value = _state.value.copy(
+        val savingState = _state.value.copy(
             isRecording = false,
             isProcessing = true,
             activeSpeakerIndex = null,
             partialText = "",
             statusMessage = "Saving note…"
         )
+        _state.value = savingState
+        MonolithIslandBridge.publish(this, savingState, 0f)
         updateNotification("Scribe: saving note to Documents/OrbVoice…")
 
         try {
@@ -1446,6 +1457,7 @@ class VoiceRecorderService : Service() {
                 statusMessage = "Save error: ${e.message}"
             )
         } finally {
+            MonolithIslandBridge.dismiss(this)
             pcmFile.delete()
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1701,11 +1713,18 @@ class VoiceRecorderService : Service() {
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val cur = _state.value
+        val islandExtras = MonolithIslandBridge.buildExtras(
+            context = this,
+            state = cur,
+            waveformLevel = if (cur.isRecording && !cur.isPaused) currentWaveformLevel() else 0f,
+        )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Orb Voice")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)
+            .setExtras(islandExtras)
             .setOngoing(true)
             .build()
     }
