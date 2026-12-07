@@ -134,6 +134,9 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
             rel_ui = "index.html" if path in ("", "/") else path.lstrip("/")
             asset = (ui_dir / rel_ui).resolve()
             if not str(asset).startswith(str(ui_dir.resolve())) or not asset.is_file():
+                if path.startswith("/assets/") or path.startswith("/api/"):
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
                 asset = ui_dir / "index.html"
             if not asset.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND)

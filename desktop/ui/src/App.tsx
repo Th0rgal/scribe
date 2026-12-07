@@ -175,7 +175,17 @@ export function App() {
   const [copilotInput, setCopilotInput] = createSignal("");
   const [copilotBusy, setCopilotBusy] = createSignal(false);
   const [canUndoCopilot, setCanUndoCopilot] = createSignal(false);
-  const [theme, setTheme] = createSignal<"dark" | "light">("dark");
+  const detectInitialTheme = (): "dark" | "light" => {
+    const injected = (window as unknown as Record<string, unknown>).__SCRIBE_SYSTEM_THEME__;
+    if (injected === "light" || injected === "dark") return injected;
+    const attr = document.documentElement.dataset.theme;
+    if (attr === "light" || attr === "dark") return attr;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches) {
+      return "light";
+    }
+    return "dark";
+  };
+  const [theme, setTheme] = createSignal<"dark" | "light">(detectInitialTheme());
 
   // Desktop voice recorder (Mic + System Audio / Google Meet)
   const [recMic, setRecMic] = createSignal(true);
@@ -202,7 +212,7 @@ export function App() {
   let saveTimer: number | undefined;
   let recTimer: number | undefined;
   let searchInputRef: HTMLInputElement | undefined;
-  let newNoteInputRef: HTMLTextAreaElement | undefined;
+  let newNoteInputRef: HTMLInputElement | undefined;
   let editorRef: HTMLTextAreaElement | undefined;
   let copilotInputRef: HTMLInputElement | undefined;
   let copilotMessagesRef: HTMLDivElement | undefined;
@@ -751,6 +761,10 @@ export function App() {
 
   onMount(() => {
     (window as unknown as Record<string, unknown>).__SCRIBE_SET_THEME__ = (t: "dark" | "light") => setTheme(t);
+    const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+    const onSchemeChange = (e: MediaQueryListEvent) => setTheme(e.matches ? "light" : "dark");
+    mq?.addEventListener?.("change", onSchemeChange);
+    onCleanup(() => mq?.removeEventListener?.("change", onSchemeChange));
     (window as unknown as Record<string, unknown>).__SCRIBE_NEW_NOTE__ = () => openNewNoteComposer();
     (window as unknown as Record<string, unknown>).__SCRIBE_NEW_RECORDING__ = () => openNewRecordingStudio();
     (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_MODE__ = toggleMode;
@@ -1232,26 +1246,23 @@ export function App() {
                 <FolderPicker value={newNoteFolder()} onChange={setNewNoteFolder} />
                 <button class="orb-meta-btn" onClick={() => createFolder(newNoteFolder())}>+ Folder</button>
               </div>
-              <div class="orb-composer-card">
-                <textarea
+              <form
+                class="orb-composer-row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  submitNewNoteComposer();
+                }}
+              >
+                <input
                   ref={newNoteInputRef}
-                  class="orb-composer-input"
-                  rows={3}
-                  placeholder="Note title or start writing... (⌘Enter to create)"
+                  type="text"
+                  class="orb-composer-title-input"
+                  placeholder="Note title..."
                   value={newNoteDraft()}
                   onInput={(e) => setNewNoteDraft(e.currentTarget.value)}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      submitNewNoteComposer();
-                    }
-                  }}
                 />
-                <div class="orb-composer-footer">
-                  <span class="orb-composer-hint">Markdown · LaTeX · Mermaid</span>
-                  <button class="orb-primary-btn" onClick={submitNewNoteComposer}>Create Note</button>
-                </div>
-              </div>
+                <button type="submit" class="orb-primary-btn">Create</button>
+              </form>
             </div>
           </section>
         </Show>

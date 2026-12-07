@@ -1,5 +1,6 @@
 /* thomas.md + Orb Frosted Glass Palette — Opaque Canvas, Translucent Sidebar */
 :root, [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #141414;
   --bg-sidebar: #121313;
   --surface: #141414;
@@ -8,6 +9,7 @@
   --border: rgba(255, 255, 255, 0.08);
   --border-specular: rgba(255, 255, 255, 0.12);
   --fg: #E6E6E5;
+  --fg-strong: #F4F4F5;
   --fg-muted: #9A9A98;
   --fg-stone: #C4BDB0;
   --fg-subtle: #6C6C6B;
@@ -19,14 +21,16 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #FBFAF6;
-  --bg-sidebar: #F6F6F4;
+  --bg-sidebar: #F5F6F8;
   --surface: #FBFAF6;
   --surface-card: #F3F1EB;
   --surface-hover: rgba(36, 36, 35, 0.055);
   --border: rgba(17, 19, 24, 0.08);
   --border-specular: rgba(17, 19, 24, 0.12);
   --fg: #171614;
+  --fg-strong: #111318;
   --fg-muted: #5C574D;
   --fg-stone: #5C574D;
   --fg-subtle: #8A8478;
@@ -72,7 +76,7 @@ html, body, #root {
   border-right: 1px solid var(--border);
 }
 [data-theme="light"] .note-rail {
-  background: rgba(246, 246, 244, 0.62);
+  background: rgba(245, 246, 248, 0.72);
 }
 
 .rail-header {
@@ -102,6 +106,7 @@ html, body, #root {
 .icon-btn:hover { background: var(--surface-hover); }
 .icon-btn.active { border-color: var(--blue); color: var(--blue); }
 .icon-btn.primary { background: var(--blue); color: #0e1116; border-color: transparent; font-weight: 500; }
+[data-theme="light"] .icon-btn.primary { color: #FFFFFF; }
 .icon-btn.danger:hover { color: var(--red); border-color: var(--red); }
 
 .rail-search { padding: 10px 12px 6px; }
@@ -1144,6 +1149,33 @@ html, body, #root {
   border: 1px solid var(--border);
   background: var(--surface-card);
   overflow: hidden;
+}
+.orb-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+}
+.orb-composer-row:focus-within {
+  border-color: var(--border-specular);
+}
+.orb-composer-title-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-strong);
+  font-size: 14.5px;
+  line-height: 1.4;
+  padding: 6px 0;
+  outline: none;
+  font-family: inherit;
+}
+.orb-composer-title-input::placeholder {
+  color: var(--fg-subtle);
 }
 .orb-composer-input {
   width: 100%;
