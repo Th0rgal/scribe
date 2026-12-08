@@ -4,3 +4,31 @@ lean_toolchain = "lean-toolchain"
 
 [build]
 jobs = 4
+
+[audit_spec]
+policy = "default"
+reject_conjunct_tautologies = true
+reject_definitional_lowering_tautology = true
+reject_identity_stubs = true
+reject_unused_param_defs = true
+reject_size_only_parsers = true
+
+[cache]
+auto_pull = true
+repo = "Th0rgal/scribe"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "desktop/lean/turbo-lean.toml",
+  "desktop/lean/lakefile.lean",
+  "desktop/lean/lean-toolchain",
+  "desktop/lean/**/*Spec*.lean",
+  "desktop/lean/c/**",
+]
