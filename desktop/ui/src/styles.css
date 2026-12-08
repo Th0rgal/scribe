@@ -270,6 +270,7 @@ html, body, #root {
 }
 [data-theme="light"] .ctx-menu {
   background: #ffffff;
+  box-shadow: 0 12px 32px rgba(30, 30, 28, 0.14);
 }
 .ctx-item {
   display: flex;
@@ -287,6 +288,20 @@ html, body, #root {
 }
 .ctx-item:hover { background: var(--surface-hover); }
 .ctx-item.danger { color: var(--red); }
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border);
+}
+.ctx-submenu {
+  display: flex;
+  flex-direction: column;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  margin: 2px 0 2px 10px;
+  max-height: 180px;
+  overflow-y: auto;
+}
 
 .canvas {
   flex: 1;
@@ -814,6 +829,17 @@ html, body, #root {
   background: var(--surface-hover);
   color: var(--fg-strong);
   font-weight: 500;
+}
+.orb-tree-row.multi-selected {
+  background: rgba(216, 216, 215, 0.09);
+  color: var(--fg-strong);
+}
+[data-theme="light"] .orb-tree-row.multi-selected {
+  background: rgba(36, 36, 35, 0.075);
+  color: var(--fg-strong);
+}
+.orb-tree-row.is-cut {
+  opacity: 0.45;
 }
 .orb-tree-row.folder-row {
   color: var(--fg);

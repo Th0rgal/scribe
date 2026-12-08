@@ -202,8 +202,12 @@ export function App() {
   const [phoneMarkdown, setPhoneMarkdown] = createSignal("");
   const [viewingPhoneLive, setViewingPhoneLive] = createSignal(false);
 
-  // Right-click context menu for sidebar folders, notes & files
+  // Right-click context menu & Orb-parity Shift/Cmd/Ctrl multi-selection for sidebar rows
   const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number; node: TreeNode } | null>(null);
+  const [ctxMoveOpen, setCtxMoveOpen] = createSignal(false);
+  const [multiSelected, setMultiSelected] = createSignal<string[]>([]);
+  const [anchorTarget, setAnchorTarget] = createSignal<string | null>(null);
+  const [cutTargets, setCutTargets] = createSignal<string[]>([]);
 
   // Quick speaker relabel for current recording
   const [relabelSource, setRelabelSource] = createSignal<string | null>(null);
@@ -306,6 +310,31 @@ export function App() {
   }
 
   const filteredTree = createMemo(() => treeNodes());
+
+  const visibleSelectablePaths = createMemo(() => {
+    const exp = expandedFolders();
+    const hasQuery = Boolean(query().trim());
+    const out: string[] = [];
+    const walk = (nodes: TreeNode[]) => {
+      for (const n of nodes) {
+        if (n.type === "folder") {
+          if (exp[n.rel_path] || hasQuery) {
+            walk(n.children || []);
+          }
+        } else {
+          out.push(n.rel_path);
+        }
+      }
+    };
+    walk(filteredTree());
+    return out;
+  });
+
+  createEffect(() => {
+    const valid = new Set(allItems().map((it) => it.rel_path));
+    setMultiSelected((prev) => (prev.length === 0 ? prev : prev.filter((p) => valid.has(p))));
+    setCutTargets((prev) => (prev.length === 0 ? prev : prev.filter((p) => valid.has(p))));
+  });
 
   const previewHtml = createMemo(() =>
     renderMarkdownWithKatex(viewingPhoneLive() ? phoneMarkdown() : markdown())
@@ -628,6 +657,99 @@ export function App() {
     await fetchNotes();
   }
 
+  async function deleteSelectedPaths(paths: string[]) {
+    if (paths.length === 0) return;
+    for (const relPath of paths) {
+      await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
+      if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
+        setCurrentPath(null);
+        setCurrentIsVoice(false);
+        setMarkdown("");
+        setAudioPath(null);
+      }
+      if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
+        setSelectedFile(null);
+      }
+      if (activeFolder() === relPath) setActiveFolder("");
+    }
+    setMultiSelected([]);
+    setCutTargets((prev) => prev.filter((p) => !paths.includes(p)));
+    await fetchNotes();
+  }
+
+  async function movePathsToFolder(paths: string[], destFolder: string) {
+    if (paths.length === 0) return;
+    const cleanDest = destFolder.replace(/^\/+|\/+$/g, "");
+    for (const oldRel of paths) {
+      const baseName = oldRel.includes("/") ? oldRel.slice(oldRel.lastIndexOf("/") + 1) : oldRel;
+      const newRel = cleanDest ? `${cleanDest}/${baseName}` : baseName;
+      if (newRel === oldRel) continue;
+      const res = await fetch("/api/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_path: oldRel, new_path: newRel }),
+      });
+      if (res.ok) {
+        if (currentPath() === oldRel) setCurrentPath(newRel);
+        if (selectedFile()?.rel_path === oldRel) {
+          const cur = selectedFile()!;
+          setSelectedFile({ ...cur, rel_path: newRel });
+        }
+      }
+    }
+    if (cleanDest) {
+      setExpandedFolders((prev) => ({ ...prev, [cleanDest]: true }));
+    }
+    setMultiSelected([]);
+    setCutTargets([]);
+    await fetchNotes();
+  }
+
+  function handleTreeLeafClick(e: MouseEvent, node: TreeNode) {
+    setCtxMenu(null);
+    setCtxMoveOpen(false);
+    const primary = selectedFile()?.rel_path ?? currentPath();
+    const isShift = e.shiftKey;
+    const isToggle = e.metaKey || e.ctrlKey;
+
+    if (isShift) {
+      e.preventDefault();
+      const visible = visibleSelectablePaths();
+      const rowIdx = visible.indexOf(node.rel_path);
+      if (rowIdx === -1) return;
+      const anchor = anchorTarget() ?? primary;
+      const foundAnchorIdx = anchor ? visible.indexOf(anchor) : -1;
+      const anchorIdx = foundAnchorIdx >= 0 ? foundAnchorIdx : rowIdx;
+      const lo = Math.min(anchorIdx, rowIdx);
+      const hi = Math.max(anchorIdx, rowIdx);
+      const next = isToggle ? [...multiSelected()] : [];
+      for (let i = lo; i <= hi; i++) {
+        const p = visible[i];
+        if (p && !next.includes(p)) next.push(p);
+      }
+      setMultiSelected(next);
+      setAnchorTarget(anchor ?? node.rel_path);
+      return;
+    }
+
+    if (isToggle) {
+      e.preventDefault();
+      const cur = multiSelected();
+      const base = cur.length > 0 ? cur : primary ? [primary] : [];
+      const next = base.includes(node.rel_path)
+        ? base.filter((p) => p !== node.rel_path)
+        : [...base, node.rel_path];
+      setMultiSelected(next);
+      setAnchorTarget(node.rel_path);
+      return;
+    }
+
+    setMultiSelected([]);
+    setAnchorTarget(node.rel_path);
+    if (node.type === "note") openNote(node.rel_path);
+    else openFile(node);
+  }
+
   async function toggleRecording() {
     if (isTranscribing()) return;
     if (!isRecording()) {
@@ -783,6 +905,14 @@ export function App() {
         setSearchOpen(false);
         return;
       }
+      if (e.key === "Escape" && (ctxMenu() || multiSelected().length > 0 || cutTargets().length > 0)) {
+        e.preventDefault();
+        setCtxMenu(null);
+        setCtxMoveOpen(false);
+        setMultiSelected([]);
+        setCutTargets([]);
+        return;
+      }
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key === "/") {
         e.preventDefault();
@@ -912,15 +1042,20 @@ export function App() {
                         ((node.type === "note" && !selectedFile() && node.rel_path === currentPath()) ||
                         (node.type === "file" && selectedFile()?.rel_path === node.rel_path)
                           ? " active"
-                          : "")
+                          : "") +
+                        (multiSelected().includes(node.rel_path) ? " multi-selected" : "") +
+                        (cutTargets().includes(node.rel_path) ? " is-cut" : "")
                       }
-                      onClick={() => {
-                        setCtxMenu(null);
-                        if (node.type === "note") openNote(node.rel_path);
-                        else openFile(node);
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
                       }}
+                      onClick={(e) => handleTreeLeafClick(e, node)}
                       onContextMenu={(e) => {
                         e.preventDefault();
+                        if (multiSelected().length > 0 && !multiSelected().includes(node.rel_path)) {
+                          setMultiSelected([]);
+                        }
+                        setCtxMoveOpen(false);
                         setCtxMenu({ x: e.clientX, y: e.clientY, node });
                       }}
                     >
@@ -931,12 +1066,17 @@ export function App() {
                 >
                   <div
                     class={"orb-tree-row folder-row" + (activeFolder() === node.rel_path ? " folder-active" : "")}
-                    onClick={() => {
+                    onClick={(e) => {
                       setCtxMenu(null);
+                      setCtxMoveOpen(false);
+                      if (!e.shiftKey && !e.metaKey && !e.ctrlKey && multiSelected().length > 0) {
+                        setMultiSelected([]);
+                      }
                       toggleFolder(node.rel_path);
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
+                      setCtxMoveOpen(false);
                       setCtxMenu({ x: e.clientX, y: e.clientY, node });
                     }}
                   >
@@ -1631,91 +1771,234 @@ export function App() {
       </Show>
 
       <Show when={ctxMenu()}>
-        {(m) => (
-          <div
-            class="ctx-menu"
-            style={`left: ${m().x}px; top: ${m().y}px;`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <Show when={m().node.type === "folder"}>
-              <button
-                class="ctx-item"
-                onClick={() => {
-                  const dir = m().node.rel_path;
-                  setCtxMenu(null);
-                  createNote(dir);
-                }}
-              >
-                New Note here
-              </button>
-              <button
-                class="ctx-item"
-                onClick={() => {
-                  const dir = m().node.rel_path;
-                  setCtxMenu(null);
-                  createFolder(dir);
-                }}
-              >
-                New Subfolder
-              </button>
-              <button
-                class="ctx-item"
-                onClick={() => {
-                  const dir = m().node.rel_path;
-                  setCtxMenu(null);
-                  triggerImportPicker(dir);
-                }}
-              >
-                Import File here
-              </button>
-            </Show>
-            <Show when={m().node.type === "note"}>
-              <button
-                class="ctx-item"
-                onClick={async () => {
-                  const p = m().node.rel_path;
-                  setCtxMenu(null);
-                  await openNote(p);
-                  setMode("edit");
-                }}
-              >
-                Edit
-              </button>
-            </Show>
-            <Show when={m().node.type === "file" && currentPath()}>
-              <button
-                class="ctx-item"
-                onClick={() => {
-                  const node = m().node;
-                  setCtxMenu(null);
-                  insertFileIntoNote(node);
-                }}
-              >
-                Insert in Note
-              </button>
-            </Show>
-            <button
-              class="ctx-item"
-              onClick={() => {
-                const node = m().node;
-                setCtxMenu(null);
-                renameNode(node);
-              }}
+        {(m) => {
+          const isBulk = () =>
+            m().node.type !== "folder" &&
+            multiSelected().length > 1 &&
+            multiSelected().includes(m().node.rel_path);
+          return (
+            <div
+              class="ctx-menu"
+              style={`left: ${m().x}px; top: ${m().y}px;`}
+              onClick={(e) => e.stopPropagation()}
             >
-              Rename
-            </button>
-            <button
-              class="ctx-item danger"
-              onClick={async () => {
-                const p = m().node.rel_path;
-                setCtxMenu(null);
-                await deleteNoteByPath(p);
-              }}
-            >
-              Delete
-            </button>
-          </div>
-        )}
+              <Show
+                when={isBulk()}
+                fallback={
+                  <>
+                    <Show when={m().node.type === "folder"}>
+                      <Show when={cutTargets().length > 0}>
+                        <button
+                          class="ctx-item"
+                          onClick={async () => {
+                            const dir = m().node.rel_path;
+                            const targets = [...cutTargets()];
+                            setCtxMenu(null);
+                            await movePathsToFolder(targets, dir);
+                          }}
+                        >
+                          Paste {cutTargets().length} here
+                        </button>
+                        <div class="ctx-sep" />
+                      </Show>
+                      <button
+                        class="ctx-item"
+                        onClick={() => {
+                          const dir = m().node.rel_path;
+                          setCtxMenu(null);
+                          createNote(dir);
+                        }}
+                      >
+                        New Note here
+                      </button>
+                      <button
+                        class="ctx-item"
+                        onClick={() => {
+                          const dir = m().node.rel_path;
+                          setCtxMenu(null);
+                          createFolder(dir);
+                        }}
+                      >
+                        New Subfolder
+                      </button>
+                      <button
+                        class="ctx-item"
+                        onClick={() => {
+                          const dir = m().node.rel_path;
+                          setCtxMenu(null);
+                          triggerImportPicker(dir);
+                        }}
+                      >
+                        Import File here
+                      </button>
+                      <div class="ctx-sep" />
+                    </Show>
+                    <Show when={m().node.type === "note"}>
+                      <button
+                        class="ctx-item"
+                        onClick={async () => {
+                          const p = m().node.rel_path;
+                          setCtxMenu(null);
+                          await openNote(p);
+                          setMode("edit");
+                        }}
+                      >
+                        Edit
+                      </button>
+                    </Show>
+                    <Show when={m().node.type === "file" && currentPath()}>
+                      <button
+                        class="ctx-item"
+                        onClick={() => {
+                          const node = m().node;
+                          setCtxMenu(null);
+                          insertFileIntoNote(node);
+                        }}
+                      >
+                        Insert in Note
+                      </button>
+                    </Show>
+                    <Show when={m().node.type !== "folder"}>
+                      <button
+                        class="ctx-item"
+                        onClick={() => setCtxMoveOpen((v) => !v)}
+                      >
+                        Move to ▸
+                      </button>
+                      <Show when={ctxMoveOpen()}>
+                        <div class="ctx-submenu">
+                          <button
+                            class="ctx-item"
+                            onClick={async () => {
+                              const p = m().node.rel_path;
+                              setCtxMenu(null);
+                              setCtxMoveOpen(false);
+                              await movePathsToFolder([p], "");
+                            }}
+                          >
+                            Notes (Root)
+                          </button>
+                          <For each={allFolders()}>
+                            {(f) => (
+                              <button
+                                class="ctx-item"
+                                onClick={async () => {
+                                  const p = m().node.rel_path;
+                                  setCtxMenu(null);
+                                  setCtxMoveOpen(false);
+                                  await movePathsToFolder([p], f);
+                                }}
+                              >
+                                {f}
+                              </button>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                      <button
+                        class="ctx-item"
+                        onClick={() => {
+                          const p = m().node.rel_path;
+                          setCutTargets([p]);
+                          setCtxMenu(null);
+                        }}
+                      >
+                        Cut
+                      </button>
+                    </Show>
+                    <button
+                      class="ctx-item"
+                      onClick={() => {
+                        const node = m().node;
+                        setCtxMenu(null);
+                        renameNode(node);
+                      }}
+                    >
+                      Rename
+                    </button>
+                    <div class="ctx-sep" />
+                    <button
+                      class="ctx-item danger"
+                      onClick={async () => {
+                        const p = m().node.rel_path;
+                        setCtxMenu(null);
+                        await deleteNoteByPath(p);
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </>
+                }
+              >
+                <button
+                  class="ctx-item"
+                  onClick={() => setCtxMoveOpen((v) => !v)}
+                >
+                  Move {multiSelected().length} to ▸
+                </button>
+                <Show when={ctxMoveOpen()}>
+                  <div class="ctx-submenu">
+                    <button
+                      class="ctx-item"
+                      onClick={async () => {
+                        const sel = [...multiSelected()];
+                        setCtxMenu(null);
+                        setCtxMoveOpen(false);
+                        await movePathsToFolder(sel, "");
+                      }}
+                    >
+                      Notes (Root)
+                    </button>
+                    <For each={allFolders()}>
+                      {(f) => (
+                        <button
+                          class="ctx-item"
+                          onClick={async () => {
+                            const sel = [...multiSelected()];
+                            setCtxMenu(null);
+                            setCtxMoveOpen(false);
+                            await movePathsToFolder(sel, f);
+                          }}
+                        >
+                          {f}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+                <button
+                  class="ctx-item"
+                  onClick={() => {
+                    setCutTargets([...multiSelected()]);
+                    setCtxMenu(null);
+                  }}
+                >
+                  Cut {multiSelected().length}
+                </button>
+                <button
+                  class="ctx-item"
+                  onClick={() => {
+                    setMultiSelected([]);
+                    setCtxMenu(null);
+                  }}
+                >
+                  Clear selection
+                </button>
+                <div class="ctx-sep" />
+                <button
+                  class="ctx-item danger"
+                  onClick={async () => {
+                    const sel = [...multiSelected()];
+                    setCtxMenu(null);
+                    await deleteSelectedPaths(sel);
+                  }}
+                >
+                  Delete {multiSelected().length}
+                </button>
+              </Show>
+            </div>
+          );
+        }}
       </Show>
     </div>
   );
