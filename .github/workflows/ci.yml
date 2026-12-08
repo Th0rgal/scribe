@@ -1,0 +1,288 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/lean/**'
+      - 'turbo-lean.toml'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'desktop/lean/**'
+      - 'turbo-lean.toml'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desktop-lean:
+    name: Desktop Lean 4.36.0 Chrome + turbo-lean Verification
+    runs-on: ${{ vars.SCRIBE_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/scribe' && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    env:
+      TURBO_LEAN_COMMIT: 4d0c16cdc6c4aeba2f2ff5e4a24361e68cefd07a
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Determine cache write trust
+        id: cache-trust
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          IS_FORK: ${{ github.event.repository.fork }}
+        run: |
+          if [ "$IS_FORK" = "false" ] && [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            echo "trusted_cache_write=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "trusted_cache_write=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install elan and Lean toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v elan >/dev/null 2>&1 && [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          elan toolchain install "$(cat desktop/lean/lean-toolchain)"
+          (cd desktop/lean && lean --version)
+
+      - name: Install Git >= 2.46 for turbo-lean trusted Git gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          # turbo-lean fails closed unless Git >= 2.46 (GIT_NO_LAZY_FETCH) is available.
+          if git version | awk '{ split($3, v, "."); exit !((v[1] > 2) || (v[1] == 2 && v[2] >= 46)) }'; then
+            git version
+            exit 0
+          fi
+          SUDO=""
+          [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          $SUDO add-apt-repository -y ppa:git-core/ppa
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends git
+          git version
+
+      - name: Restore cached turbo-lean CLI binary (read-only)
+        id: cache-turbo-bin
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/turbo-lean-action-bin
+          key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
+
+      - name: Install pinned turbo-lean CLI binary
+        shell: bash
+        env:
+          TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
+        run: |
+          set -euo pipefail
+          CACHE_DIR="$HOME/.cache/turbo-lean-action-bin"
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            BIN_DIR="$CACHE_DIR"
+          else
+            # Untrusted runs never write to the shared cache path (I1/I2 isolation).
+            BIN_DIR="${RUNNER_TEMP}/turbo-lean-action-bin"
+          fi
+          mkdir -p "$BIN_DIR"
+          if [ -x "$CACHE_DIR/turbo-lean" ] && [ "$(cat "$CACHE_DIR/.commit" 2>/dev/null || true)" = "$TURBO_LEAN_COMMIT" ]; then
+            if [ "$BIN_DIR" != "$CACHE_DIR" ]; then
+              cp "$CACHE_DIR/turbo-lean" "$BIN_DIR/turbo-lean"
+              echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
+            fi
+          else
+            if ! command -v cargo >/dev/null 2>&1; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+              export PATH="$HOME/.cargo/bin:$PATH"
+            fi
+            SRC_DIR="${RUNNER_TEMP}/turbo-lean-src"
+            STAGE_ROOT="${RUNNER_TEMP}/turbo-lean-stage"
+            rm -rf "$SRC_DIR" "$STAGE_ROOT"
+            git init -q "$SRC_DIR"
+            git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" checkout -q FETCH_HEAD
+            test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TURBO_LEAN_COMMIT"
+            CARGO_TARGET_DIR="${RUNNER_TEMP}/turbo-lean-target" cargo install --path "$SRC_DIR/crates/turbo-lean" --root "$STAGE_ROOT" --locked --force
+            cp "$STAGE_ROOT/bin/turbo-lean" "$BIN_DIR/turbo-lean"
+            echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
+            rm -rf "$SRC_DIR" "$STAGE_ROOT" "${RUNNER_TEMP}/turbo-lean-target"
+          fi
+          chmod 0755 "$BIN_DIR/turbo-lean"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          echo "TURBO_LEAN_BIN=$BIN_DIR/turbo-lean" >> "$GITHUB_ENV"
+          "$BIN_DIR/turbo-lean" --version
+
+      - name: Configure isolated TURBO_LEAN_HOME
+        shell: bash
+        env:
+          TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
+        run: |
+          set -euo pipefail
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            TL_HOME="$HOME/.cache/turbo-lean"
+            TRUST_DOMAIN="trusted"
+          else
+            TL_HOME="${RUNNER_TEMP}/turbo-lean-home"
+            TRUST_DOMAIN="untrusted"
+          fi
+          mkdir -p "$TL_HOME"
+          echo "TURBO_LEAN_HOME=$TL_HOME" >> "$GITHUB_ENV"
+          echo "TRUST_DOMAIN=$TRUST_DOMAIN" >> "$GITHUB_ENV"
+
+      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+        shell: bash
+        run: |
+          set -uo pipefail
+          turbo-lean --no-daemon --no-telemetry --json cache pull --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
+
+      - name: Build, self-test & verify desktop/lean with turbo-lean
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
+            BASE_REF="$(git rev-parse 'HEAD^1')"
+          elif [ -n "${PR_BASE_SHA:-}" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+          else
+            BASE_REF="$(git rev-parse 'HEAD~1')"
+          fi
+          echo "BASE_REF=$BASE_REF"
+
+          VERIFY_MODE="trusted"
+          if [ "$TRUSTED_CACHE_WRITE" != "true" ]; then
+            # Same pattern as Th0rgal/lean-ui: GitHub-hosted ubuntu-24.04 sets
+            # kernel.apparmor_restrict_unprivileged_userns=1, which blocks unprivileged
+            # bwrap --unshare-all. Lift it on the ephemeral runner so untrusted PRs
+            # are verified inside turbo-lean's bubblewrap sandbox.
+            SUDO=""
+            [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+            if ! command -v bwrap >/dev/null 2>&1; then
+              $SUDO apt-get update
+              $SUDO apt-get install -y --no-install-recommends bubblewrap
+            fi
+            if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+              $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+            fi
+            if bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 --ro-bind /etc /etc true; then
+              VERIFY_MODE="untrusted"
+            else
+              echo "::warning::bubblewrap sandbox unavailable on this runner; falling back to pr-verify --mode trusted with isolated TURBO_LEAN_HOME"
+            fi
+          fi
+          echo "VERIFY_MODE=$VERIFY_MODE"
+
+          (cd desktop/lean && lake build && lake build scribe-lean-chrome)
+          ./desktop/lean/.lake/build/bin/scribe-lean-chrome --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
+          grep -Fq "scribe-lean-chrome ok" "${RUNNER_TEMP}/scribe-self-test.txt"
+
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            turbo-lean --no-daemon --no-telemetry --json build --project-dir desktop/lean --trust-domain trusted
+          fi
+
+          turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+          turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+
+      - name: Prune turbo-lean CAS & stage cache pack (main push only)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          turbo-lean --no-daemon --no-telemetry --json gc --max-reclaimable-bytes 2147483648 || true
+          STAGE_DIR="${RUNNER_TEMP}/scribe-cas-stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          turbo-lean --no-daemon --no-telemetry --json export -o "$STAGE_DIR/cache.tlpack"
+          cp "$TURBO_LEAN_BIN" "$STAGE_DIR/turbo-lean"
+          (cd "$STAGE_DIR" && sha256sum cache.tlpack turbo-lean > sha256sums.txt && cat sha256sums.txt)
+
+      - name: Upload cache pack artifact (main push only)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scribe-cas-pack
+          path: ${{ runner.temp }}/scribe-cas-stage/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Save cached turbo-lean CLI binary (main push only)
+        if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-turbo-bin.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/turbo-lean-action-bin
+          key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ env.TURBO_LEAN_COMMIT }}
+
+  publish-cache:
+    name: Push Rolling turbo-lean-cache Pre-Release (main push only)
+    needs: [desktop-lean]
+    if: github.repository == 'Th0rgal/scribe' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TURBO_LEAN_NO_DAEMON: "1"
+      TURBO_LEAN_TELEMETRY: "off"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download cache pack artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: scribe-cas-pack
+          path: ${{ runner.temp }}/scribe-cas-stage
+
+      - name: Install Git >= 2.46 for turbo-lean trusted Git gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git version | awk '{ split($3, v, "."); exit !((v[1] > 2) || (v[1] == 2 && v[2] >= 46)) }'; then
+            git version
+            exit 0
+          fi
+          sudo add-apt-repository -y ppa:git-core/ppa
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends git
+          git version
+
+      - name: Verify, import and push rolling turbo-lean-cache Pre-Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/scribe-cas-stage"
+          (cd "$STAGE_DIR" && sha256sum -c sha256sums.txt)
+          chmod 0755 "$STAGE_DIR/turbo-lean"
+          export TURBO_LEAN_HOME="${RUNNER_TEMP}/turbo-lean-publish-home"
+          rm -rf "$TURBO_LEAN_HOME"
+          mkdir -p "$TURBO_LEAN_HOME"
+          "$STAGE_DIR/turbo-lean" --version
+          "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
+          "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json cache push --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --keep 5
