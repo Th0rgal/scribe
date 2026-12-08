@@ -1,0 +1,20 @@
+# turbo-lean cache & PR trust-tier policy for Th0rgal/scribe
+[cache]
+auto_pull = true
+repo = "Th0rgal/scribe"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+protected_paths = [
+  ".github/**",
+  "CODEOWNERS",
+  ".github/CODEOWNERS",
+  "turbo-lean.toml",
+  "desktop/lean/turbo-lean.toml",
+  "desktop/lean/lakefile.lean",
+  "desktop/lean/lean-toolchain",
+  "desktop/lean/**/*Spec*.lean",
+  "desktop/lean/c/**",
+]
