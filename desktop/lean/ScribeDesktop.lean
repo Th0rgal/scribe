@@ -38,7 +38,7 @@ structure NoteRow where
   deriving Repr
 
 def filterNotes (query : String) (rows : List NoteRow) : List NoteRow :=
-  let q := query.trim.toLower
+  let q := query.trimAscii.toString.toLower
   if q.isEmpty then rows
   else rows.filter fun r =>
     (r.title.toLower.splitOn q).length > 1 || (r.relPath.toLower.splitOn q).length > 1
