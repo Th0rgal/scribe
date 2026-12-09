@@ -359,7 +359,17 @@ structure LiveApp where
   lastRowClickId : String := ""
   lastRowClickMs : Nat := 0
   spinnerPhase : Nat := 0
+  /-- The host currently sends zero-copy DMA-BUF frames (cleared the moment the renderer can no
+      longer import them, see `pollFrame`). -/
+  zeroCopyOn : Bool := false
   deriving Inhabited
+
+/-- Zero copy needs both ends: the compositor must offer `zwp_linux_dmabuf_v1` frames *and* the
+    renderer must be able to import another process's buffer as a sampled texture. The Phase 1
+    (`present`) and CPU backends draw pixels only, so a DMA-BUF frame shows up there as the flat
+    placeholder box — which is what turned the note pane into a blank `#C8D2E6` rectangle. -/
+private def zeroCopyFits (hostHasDmabuf : Bool) (vk : Vulkan.VulkanContext) : Bool :=
+  hostHasDmabuf && vk.backend == .vkInstanced && vk.canImportDmabuf
 
 private def refreshCaches (a : LiveApp) : LiveApp :=
   { a with
@@ -993,6 +1003,9 @@ private def runHeadlessGolden (args : List String) (rcfg : Runtime.RuntimeConfig
   let sc := max 1 rcfg.scale120
   let devW := (logW * sc) / 120
   let devH := (logH * sc) / 120
+  -- The golden renders on the CPU, so the live decision (`zeroCopyFits`) is false here; `--zero-copy`
+  -- forces WebKit's DMA-BUF through the offscreen instanced pipeline as an import regression test.
+  let zeroCopy := args.contains "--zero-copy"
 
   let mut st : ScribeState := {
     theme := mode
@@ -1039,6 +1052,18 @@ private def runHeadlessGolden (args : List String) (rcfg : Runtime.RuntimeConfig
     s!"document.addEventListener('DOMContentLoaded',()=>\{document.documentElement.dataset.nativeShell='true';document.documentElement.dataset.theme='{tStr}';});"
 
   let mut webImg : Option RasterImage := none
+  -- A `--zero-copy` frame is imported by the offscreen GPU pipeline, so it must be rendered while
+  -- the web view is still alive: its DMA-BUF fds belong to the host connection and die with it.
+  let fonts ← KitFontBank.openDefault
+  let renderGolden (s : ScribeState) (img : Option RasterImage) : IO Unit := do
+    let rows := buildSidebarRows s
+    let palItems := Ui.buildScribePaletteItems s
+    let spec := Ui.buildFrameSpec s rows palItems img devW devH sc 10
+    let imgs : ImageStore := match img with | some ri => #[ri] | none => #[]
+    renderShellGoldenToPng fonts logW logH sc spec outPath (images := imgs)
+    let importFailure ← LeanUI.Vk.takeDmabufImportFailure
+    IO.println (s!"wrote golden {outPath} ({logW}x{logH}, theme={reprStr mode}, wpeFrame={img.isSome}, " ++
+      s!"zeroCopy={zeroCopy}, importFailure={importFailure.getD "none"})")
   let daemonProc? ← try
     let p ← IO.Process.spawn {
       cmd := localdBin
@@ -1066,7 +1091,7 @@ private def runHeadlessGolden (args : List String) (rcfg : Runtime.RuntimeConfig
     -- Spawn `leanui-webview-host` via a tiny env-setting wrapper or current process env:
     -- Since `lean_ui_wvh_spawn` inherits `environ`, set `LEANUI_WEBVIEW_INIT_JS` via FFI/putenv?
     -- Even cleaner: we also call `WebView.evalJS` immediately on load AND `App.tsx` checks `?native=1&theme=light|dark` or `__SCRIBE_SET_THEME__`!
-    let wv ← WebView.create stageDevW.toUInt32 devH.toUInt32 sc.toUInt32 false
+    let wv ← WebView.create stageDevW.toUInt32 devH.toUInt32 sc.toUInt32 zeroCopy
     try
       if (← WebView.backendInfo) != .software then
         WebView.loadURL wv s!"http://127.0.0.1:{port}/?native=1&theme={tStr}&open=Research/variational-inference.md"
@@ -1082,32 +1107,31 @@ private def runHeadlessGolden (args : List String) (rcfg : Runtime.RuntimeConfig
               s!"window.__SCRIBE_OPEN_PATH__ && window.__SCRIBE_OPEN_PATH__('Research/variational-inference.md','note');")).toBaseIO
             break
           if step > 0 then IO.sleep 80
-        -- Pump frames across 900ms so SolidJS + KaTeX + CSS variables settle into a crisp final buffer
-        for _ in [:18] do
+        -- Pump frames across 1.2s so SolidJS + KaTeX + CSS variables settle into a crisp final buffer.
+        -- A DMA-BUF frame stays the host's until it is released, and the host renders no more once
+        -- ORB_WV_MAX_HELD are out, so hand the previous one back as soon as a newer one arrives.
+        let mut heldId : Option UInt32 := none
+        for _ in [:24] do
           IO.sleep 50
           discard <| WebView.pollMessages wv
           match (← WebView.acquireFrame wv) with
           | .none => pure ()
           | f =>
+            if let some old := heldId then WebView.releaseFrame wv old
+            heldId := match f with | .dmabuf id .. => some id | _ => none
             if let some ri := f.toRasterImage 1 then
               webImg := some ri
+      renderGolden st webImg
     finally
       WebView.destroy wv
+
+  if !daemonProc?.isSome then
+    renderGolden st none
+  fonts.close
 
   if let some proc := daemonProc? then
     discard <| (IO.Process.output { cmd := "kill", args := #[toString proc.pid] }).toBaseIO
   discard <| (IO.Process.output { cmd := "rm", args := #["-rf", tmpBase.toString] }).toBaseIO
-
-  let fonts ← KitFontBank.openDefault
-  try
-    let rows := buildSidebarRows st
-    let palItems := Ui.buildScribePaletteItems st
-    let spec := Ui.buildFrameSpec st rows palItems webImg devW devH sc 10
-    let imgs : ImageStore := match webImg with | some ri => #[ri] | none => #[]
-    renderShellGoldenToPng fonts logW logH sc spec outPath (images := imgs)
-    IO.println s!"wrote golden {outPath} ({logW}x{logH}, theme={reprStr mode}, wpeFrame={webImg.isSome})"
-  finally
-    fonts.close
   return 0
 
 -- =============================================================================
@@ -1164,13 +1188,16 @@ def main (args : List String) : IO UInt32 := do
   let (bw0, bh0) := wl.deviceBufferSize
   let sbDev0 := initUi.shellLayout.effectiveSidebarWidthDev wl.scale120
   let stageDev0 := max 1 (bw0 - min bw0 sbDev0)
-  let wantZeroCopy := wl.hasLinuxDmabuf && rcfg.gpuMode != .disabled && rcfg.gpuMode != .lavapipe
+
+  let placeholder := refreshCaches { ui := initUi }
+  -- The backend is only known once the runtime exists, so zero copy is decided from what the GPU
+  -- session can actually import (`zeroCopyFits`) rather than from the requested mode.
+  let rt0 ← Runtime.initRuntimeOn rcfg wl placeholder
+  let wantZeroCopy := zeroCopyFits wl.hasLinuxDmabuf rt0.vulkan
 
   let wvTask ← IO.asTask (prio := .dedicated) do
     WebView.create stageDev0.toUInt32 (max 1 bh0).toUInt32 wl.scale120.toUInt32 wantZeroCopy
 
-  let placeholder := refreshCaches { ui := initUi }
-  let rt0 ← Runtime.initRuntimeOn rcfg wl placeholder
   let fonts ← KitFontBank.openDefault
   let wv ← IO.ofExcept wvTask.get
 
@@ -1201,6 +1228,7 @@ def main (args : List String) : IO UInt32 := do
 
       let startApp := syncThemeToWeb { placeholder with
         wv := wv
+        zeroCopyOn := wantZeroCopy
         lastStageDevSize := (stageDev0, max 1 bh0, wl.scale120) }
 
       Runtime.runWindow { rt0 with app := startApp }
@@ -1288,6 +1316,26 @@ def main (args : List String) : IO UInt32 := do
               WebView.execJS app.wv
                 s!"document.documentElement.dataset.nativeShell='true';window.__SCRIBE_SET_THEME__&&window.__SCRIBE_SET_THEME__('{tStr}');"
 
+          -- Zero copy is a property of *this* renderer: if the backend fell back (DEVICE_LOST) or the
+          -- driver refused a frame, stop asking for DMA-BUF frames and take shared-memory ones instead
+          -- of leaving the note pane on the placeholder.
+          if app.zeroCopyOn then
+            let importFailure ← LeanUI.Vk.takeDmabufImportFailure
+            if rt.vulkan.backend != .vkInstanced || importFailure.isSome then
+              WebView.setZeroCopy app.wv false
+              if let some id := app.webImageId then WebView.releaseFrame app.wv id
+              for (fid, _) in app.retiring do WebView.releaseFrame app.wv fid
+              app := { app with
+                zeroCopyOn := false, webImage := none, webImageId := none, retiring := #[] }
+              dirty := true
+              let why := importFailure.map (fun f => s!", import: {f}") |>.getD ""
+              IO.eprintln (s!"scribe: zero copy off (backend={repr rt.vulkan.backend}{why}); " ++
+                "the web view now sends shared-memory frames")
+              -- Ask the page for one repaint so a frame arrives without waiting for the next edit.
+              WebView.execJS app.wv
+                ("(()=>{const e=document.documentElement;e.style.transform='translateZ(0)';" ++
+                "requestAnimationFrame(()=>{e.style.transform='';});})()")
+
           let (doneIds, keepIds) := app.retiring.partition fun (_, stamp) => rt.framesRendered >= stamp + 2
           for (fid, _) in doneIds do
             WebView.releaseFrame app.wv fid
@@ -1298,7 +1346,12 @@ def main (args : List String) : IO UInt32 := do
             | .none => pure ()
             | f =>
               let nextGen := app.webGen + 1
-              if let some ri := f.toRasterImage nextGen then
+              -- A DMA-BUF the host exported before it saw a downgrade has no pixels to draw here:
+              -- hand it straight back instead of showing the placeholder.
+              let unusable := match f with | .dmabuf .. => !app.zeroCopyOn | _ => false
+              if unusable then
+                if let .dmabuf id .. := f then WebView.releaseFrame app.wv id
+              else if let some ri := f.toRasterImage nextGen then
                 let retiring := match app.webImageId with
                   | some oldId => app.retiring.push (oldId, rt.framesRendered)
                   | none => app.retiring
