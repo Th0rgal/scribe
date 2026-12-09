@@ -1,5 +1,6 @@
 # turbo-lean cache & PR trust-tier policy for Th0rgal/scribe
 [cache]
+url = "https://cas.lean.ci"
 auto_pull = true
 repo = "Th0rgal/scribe"
 tag = "turbo-lean-cache"
