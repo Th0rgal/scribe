@@ -162,6 +162,20 @@ jobs:
           git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 https://github.com/Th0rgal/lean-ui.git "$LEAN_UI_REV"
           git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
 
+          # The offline verifier clones Lake path dependencies by their package root.
+          # Give the nested Lean package a Git root containing exactly the pinned subtree.
+          checkout="$PWD/desktop/lean/.lake/packages/lean-ui"
+          package="$checkout/lean"
+          tree=$(git -C "$checkout" rev-parse "$LEAN_UI_REV:lean")
+          git init -q "$package"
+          git -C "$package" fetch -q --depth=1 --no-tags "$checkout" "$LEAN_UI_REV"
+          export GIT_AUTHOR_DATE="$(git -C "$checkout" show -s --format=%aI "$LEAN_UI_REV")"
+          export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          snapshot=$(git -C "$package" -c user.name="Scribe CI" -c user.email="ci@localhost" commit-tree "$tree" -m "Lean package from $LEAN_UI_REV")
+          git -C "$package" reset --quiet --mixed "$snapshot"
+          test "$(git -C "$package" rev-parse 'HEAD^{tree}')" = "$tree"
+          git -C "$package" diff --exit-code
+
       - name: Install pinned cache transport
         id: cas-client
         uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@087cde5ec7db9d75be3067a0c88d9d12aeb7f31b
