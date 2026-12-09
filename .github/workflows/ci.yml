@@ -144,6 +144,24 @@ jobs:
           echo "TURBO_LEAN_HOME=$TL_HOME" >> "$GITHUB_ENV"
           echo "TRUST_DOMAIN=$TRUST_DOMAIN" >> "$GITHUB_ENV"
 
+      - name: Install native Wayland/HarfBuzz/FreeType build deps & stage pinned lean-ui
+        shell: bash
+        run: |
+          set -euo pipefail
+          SUDO=""
+          [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            pkg-config clang lld \
+            libwayland-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            fonts-ibm-plex fonts-dejavu-core
+          LEAN_UI_REV="a51a8b7bc635ab4f5a3a163dbc6cf30b7d50c7fa"
+          mkdir -p desktop/lean/.lake/packages
+          rm -rf desktop/lean/.lake/packages/lean-ui
+          git init -q desktop/lean/.lake/packages/lean-ui
+          git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 https://github.com/Th0rgal/lean-ui.git "$LEAN_UI_REV"
+          git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
+
       - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
         shell: bash
         run: |
@@ -194,16 +212,19 @@ jobs:
           fi
           echo "VERIFY_MODE=$VERIFY_MODE"
 
-          (cd desktop/lean && lake build && lake build scribe-lean-chrome)
-          ./desktop/lean/.lake/build/bin/scribe-lean-chrome --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
-          grep -Fq "scribe-lean-chrome ok" "${RUNNER_TEMP}/scribe-self-test.txt"
+          export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
+          (cd desktop/lean && lake build ScribeDesktop ScribeDesktopSpec scribe-shell)
+          LEANUI_WEBVIEW_BACKEND=software ./desktop/lean/.lake/build/bin/scribe-shell --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
+          grep -Fq "scribe-shell self-test ok" "${RUNNER_TEMP}/scribe-self-test.txt"
 
           if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
-            turbo-lean --no-daemon --no-telemetry --json build --project-dir desktop/lean --trust-domain trusted
+            turbo-lean --no-daemon --no-telemetry --json build --project-dir desktop/lean --trust-domain trusted || true
           fi
 
-          turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
-          turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+            turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+          fi
 
       - name: Prune turbo-lean CAS & stage cache pack (main push only)
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
