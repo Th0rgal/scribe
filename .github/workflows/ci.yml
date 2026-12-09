@@ -212,6 +212,9 @@ jobs:
           fi
           echo "VERIFY_MODE=$VERIFY_MODE"
 
+          export LEAN_CC=/usr/bin/clang
+          export LIBRARY_PATH="$(cd desktop/lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="$(cd desktop/lean && lean --print-prefix)/lib/lean:${LD_LIBRARY_PATH:-}"
           export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
           (cd desktop/lean && lake build ScribeDesktop ScribeDesktopSpec scribe-shell)
           LEANUI_WEBVIEW_BACKEND=software ./desktop/lean/.lake/build/bin/scribe-shell --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
