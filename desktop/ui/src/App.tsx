@@ -429,7 +429,7 @@ export function App() {
     setActiveFolder(relPath);
   }
 
-  async function fetchNotes(q = query()) {
+    async function fetchNotes(q = query()) {
     try {
       const res = await fetch(`/api/tree?q=${encodeURIComponent(q)}`);
       if (!res.ok) return;
@@ -437,8 +437,13 @@ export function App() {
       const nodes: TreeNode[] = data.nodes || [];
       setTreeNodes(nodes);
       if (!currentPath() && !selectedFile()) {
-        const first = findFirstNote(nodes);
-        if (first) openNote(first.rel_path);
+        const requestedOpen = new URLSearchParams(window.location.search).get("open");
+        if (requestedOpen) {
+          await openNote(requestedOpen);
+        } else {
+          const first = findFirstNote(nodes);
+          if (first) openNote(first.rel_path);
+        }
       }
     } catch {
       // offline
@@ -881,20 +886,94 @@ export function App() {
     }
   }
 
+  const postToNativeShell = (payload: Record<string, unknown>) => {
+    try {
+      const wk = (window as unknown as {
+        webkit?: { messageHandlers?: { leanuiNative?: { postMessage?: (m: string) => void } } };
+      }).webkit;
+      wk?.messageHandlers?.leanuiNative?.postMessage?.(JSON.stringify(payload));
+    } catch {
+      // running standalone in browser
+    }
+  };
+
+  createEffect(() => {
+    postToNativeShell({
+      command: "scribe_state",
+      path: selectedFile()?.rel_path || currentPath() || "",
+      view: canvasView(),
+      canBack: navIndex() > 0,
+      canForward: navIndex() >= 0 && navIndex() + 1 < navHistory().length,
+      recording: isRecording() || phoneRecording(),
+      phoneConnected: phoneConnected(),
+      theme: theme(),
+    });
+  });
+
   onMount(() => {
-    (window as unknown as Record<string, unknown>).__SCRIBE_SET_THEME__ = (t: "dark" | "light") => setTheme(t);
+    const win = window as unknown as Record<string, unknown>;
+    const params = new URLSearchParams(window.location.search);
+    if (win.__SCRIBE_NATIVE_SHELL__ || params.get("native") === "1") {
+      document.documentElement.dataset.nativeShell = "true";
+    }
+    const urlTheme = params.get("theme");
+    if (urlTheme === "light" || urlTheme === "dark") {
+      setTheme(urlTheme);
+    } else if (win.__SCRIBE_INITIAL_THEME__ === "light" || win.__SCRIBE_INITIAL_THEME__ === "dark") {
+      setTheme(win.__SCRIBE_INITIAL_THEME__ as "dark" | "light");
+    }
+    win.__SCRIBE_SET_THEME__ = (t: "dark" | "light") => setTheme(t);
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
     const onSchemeChange = (e: MediaQueryListEvent) => setTheme(e.matches ? "light" : "dark");
     mq?.addEventListener?.("change", onSchemeChange);
     onCleanup(() => mq?.removeEventListener?.("change", onSchemeChange));
-    (window as unknown as Record<string, unknown>).__SCRIBE_NEW_NOTE__ = () => openNewNoteComposer();
-    (window as unknown as Record<string, unknown>).__SCRIBE_NEW_RECORDING__ = () => openNewRecordingStudio();
-    (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_MODE__ = toggleMode;
-    (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_SIDEBAR__ = () => setSidebarOpen((v) => !v);
-    (window as unknown as Record<string, unknown>).__SCRIBE_TOGGLE_COPILOT__ = toggleCopilot;
-    (window as unknown as Record<string, unknown>).__SCRIBE_OPEN_SEARCH__ = openSearchOverlay;
-    (window as unknown as Record<string, unknown>).__SCRIBE_FOCUS_SEARCH__ = openSearchOverlay;
-    (window as unknown as Record<string, unknown>).__SCRIBE_FILTER__ = (q: string) => {
+    win.__SCRIBE_NEW_NOTE__ = (folder?: string) => openNewNoteComposer(typeof folder === "string" ? folder : activeFolder());
+    win.__SCRIBE_NEW_RECORDING__ = (folder?: string) => openNewRecordingStudio(typeof folder === "string" ? folder : activeFolder());
+    win.__SCRIBE_IMPORT_PICKER__ = (folder?: string) => triggerImportPicker(typeof folder === "string" ? folder : activeFolder());
+    win.__SCRIBE_OPEN_PHONE_LIVE__ = () => {
+      setViewingPhoneLive(true);
+      setSelectedFile(null);
+      setCanvasView("phone-live");
+      setMode("preview");
+    };
+    win.__SCRIBE_NAV_HISTORY__ = (delta: -1 | 1) => navigateHistory(delta);
+    win.__SCRIBE_RELOAD_TREE__ = async () => {
+      await fetchNotes(query());
+      const cur = currentPath();
+      if (cur && canvasView() === "note") {
+        await openNote(cur, false);
+      }
+    };
+    win.__SCRIBE_OPEN_PATH__ = async (relPath: string, kind?: "note" | "file") => {
+      if (!relPath) return;
+      if (kind === "note" || (!kind && relPath.toLowerCase().endsWith(".md"))) {
+        await openNote(relPath, true);
+        return;
+      }
+      let target = allItems().find((n) => n.rel_path === relPath);
+      if (!target) {
+        await fetchNotes("");
+        target = allItems().find((n) => n.rel_path === relPath);
+      }
+      if (target) {
+        if (target.type === "note") await openNote(target.rel_path, true);
+        else await openFile(target, true);
+      } else {
+        await openNote(relPath, true);
+      }
+    };
+    win.__SCRIBE_TOGGLE_MODE__ = toggleMode;
+    win.__SCRIBE_TOGGLE_SIDEBAR__ = () => {
+      if (document.documentElement.dataset.nativeShell === "true") {
+        postToNativeShell({ command: "toggle_sidebar" });
+      } else {
+        setSidebarOpen((v) => !v);
+      }
+    };
+    win.__SCRIBE_TOGGLE_COPILOT__ = toggleCopilot;
+    win.__SCRIBE_OPEN_SEARCH__ = openSearchOverlay;
+    win.__SCRIBE_FOCUS_SEARCH__ = openSearchOverlay;
+    win.__SCRIBE_FILTER__ = (q: string) => {
       setQuery(q);
       fetchNotes(q);
     };

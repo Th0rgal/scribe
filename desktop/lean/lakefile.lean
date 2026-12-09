@@ -1,12 +1,28 @@
 import Lake
-open Lake DSL
+open System Lake DSL
 
-package «scribe-desktop» where
-  version := v!"0.2.0"
+package «ScribeDesktop» where
+  leanOptions := #[⟨`autoImplicit, false⟩, ⟨`warningAsError, true⟩]
+  moreLinkArgs := #[
+    "-lwayland-client",
+    "-lxkbcommon",
+    "-lfreetype",
+    "-lharfbuzz",
+    "-lfontconfig",
+    "-ldl"
+  ]
+
+require «lean-ui» from ".lake/packages/lean-ui/lean"
 
 @[default_target]
 lean_lib «ScribeDesktop» where
-  srcDir := "."
+  roots := #[`ScribeDesktop]
+  precompileModules := false
 
-lean_exe «scribe-lean-chrome» where
-  root := `ScribeDesktop
+lean_lib «ScribeDesktopSpec» where
+  roots := #[`ScribeDesktop.Spec]
+  precompileModules := false
+
+lean_exe «scribe-shell» where
+  root := `ScribeDesktop.Main
+  supportInterpreter := false

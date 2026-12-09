@@ -1,12 +1,12 @@
-/* thomas.md + Orb Frosted Glass Palette — Opaque Canvas, Translucent Sidebar */
+/* thomas.md + LeanUI.Kit Editorial Preset — Warm Charcoal / Warm Paper Canvas, Frosted Sidebar */
 :root, [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #141414;
+  --bg: #131110;
   --bg-sidebar: #121313;
-  --surface: #141414;
-  --surface-card: #1a1918;
+  --surface: #131110;
+  --surface-card: #1a1816;
   --surface-hover: rgba(216, 216, 215, 0.06);
-  --border: rgba(255, 255, 255, 0.08);
+  --border: #2C2C2C;
   --border-specular: rgba(255, 255, 255, 0.12);
   --fg: #E6E6E5;
   --fg-strong: #F4F4F5;
@@ -23,11 +23,11 @@
 [data-theme="light"] {
   color-scheme: light;
   --bg: #FBFAF6;
-  --bg-sidebar: #F5F6F8;
+  --bg-sidebar: #F6F6F4;
   --surface: #FBFAF6;
   --surface-card: #F3F1EB;
   --surface-hover: rgba(36, 36, 35, 0.055);
-  --border: rgba(17, 19, 24, 0.08);
+  --border: #E0DFD9;
   --border-specular: rgba(17, 19, 24, 0.12);
   --fg: #171614;
   --fg-strong: #111318;
@@ -38,7 +38,7 @@
   --amber: #B37400;
   --blue: #2D6FD1;
   --red: #CC3B3B;
-  --sidebar-opacity: 72%;
+  --sidebar-opacity: 86%;
 }
 
 * {
@@ -318,6 +318,19 @@ html, body, #root {
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
   background: transparent;
+}
+/* Zero-GTK LeanUI.Kit + WPE Native Shell: native Vulkan sidebar owns `.note-rail` & 35px topbar alignment */
+[data-native-shell="true"] .note-rail {
+  display: none !important;
+}
+[data-native-shell="true"] .canvas {
+  flex: 1;
+  width: 100%;
+}
+[data-native-shell="true"] .canvas-bar {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 14px;
 }
 .note-path {
   font-size: 13px;
