@@ -178,7 +178,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@087cde5ec7db9d75be3067a0c88d9d12aeb7f31b
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
 
       - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
         shell: bash
@@ -279,8 +279,7 @@ jobs:
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
           "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir desktop/lean --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
-          cp "${{ steps.cas-client.outputs.binary }}" "$STAGE_DIR/turbo-lean"
-          (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt && cat sha256sums.txt)
+          (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json > sha256sums.txt && cat sha256sums.txt)
 
       - name: Upload cache pack artifact (main push only)
         if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' }}
@@ -336,6 +335,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends git
           git version
 
+      - name: Install publisher from pinned source
+        id: publisher
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@b058245639dd8546e6a8cae2a40fa85fe1e6e05a
+
       - name: Verify, import and push rolling turbo-lean-cache Pre-Release
         shell: bash
         env:
@@ -347,16 +350,15 @@ jobs:
           set -euo pipefail
           STAGE_DIR="${RUNNER_TEMP}/scribe-cas-stage"
           (cd "$STAGE_DIR" && sha256sum -c sha256sums.txt)
-          chmod 0755 "$STAGE_DIR/turbo-lean"
           export TURBO_LEAN_HOME="${RUNNER_TEMP}/turbo-lean-publish-home"
           rm -rf "$TURBO_LEAN_HOME"
           mkdir -p "$TURBO_LEAN_HOME"
-          "$STAGE_DIR/turbo-lean" --version
-          IMPORT_JSON="$("$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted)"
+          "${{ steps.publisher.outputs.binary }}" --version
+          IMPORT_JSON="$("${{ steps.publisher.outputs.binary }}" --no-daemon --no-telemetry --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted)"
           echo "$IMPORT_JSON"
           IMPORTED_ACTIONS="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("imported_actions", 0))' "$IMPORT_JSON")"
           if [ "$IMPORTED_ACTIONS" -gt 0 ]; then
-            "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json cache push --scope "$STAGE_DIR/scope.json" --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --keep 5
+            "${{ steps.publisher.outputs.binary }}" --no-daemon --no-telemetry --json cache push --scope "$STAGE_DIR/scope.json" --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --keep 5
           else
             echo "::error::No verified portable actions available to publish"
             exit 1
@@ -369,6 +371,6 @@ jobs:
         run: |
           set -euo pipefail
           export TURBO_LEAN_HOME="$(mktemp -d "$RUNNER_TEMP/scribe-verify.XXXXXX")"
-          "$RUNNER_TEMP/scribe-cas-stage/turbo-lean" --no-daemon --json cache pull --url https://cas.lean.ci --repo Th0rgal/scribe --branch main --project-dir desktop/lean --trust-domain untrusted |
+          "${{ steps.publisher.outputs.binary }}" --no-daemon --json cache pull --url https://cas.lean.ci --repo Th0rgal/scribe --branch main --project-dir desktop/lean --trust-domain untrusted |
             tee "$RUNNER_TEMP/scribe-restore.json"
           jq -e --arg sha "$GITHUB_SHA" '.source == "cas" and .commit == $sha and .imported_actions > 0 and .imported_blobs > 0' "$RUNNER_TEMP/scribe-restore.json"
