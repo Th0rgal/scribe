@@ -27,7 +27,7 @@ jobs:
     runs-on: ${{ vars.SCRIBE_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/scribe' && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
-      TURBO_LEAN_COMMIT: 4d0c16cdc6c4aeba2f2ff5e4a24361e68cefd07a
+      TURBO_LEAN_COMMIT: 56e615fbd230ff63c3c3c2e9b1432fa578f47127
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
     steps:
@@ -117,8 +117,8 @@ jobs:
             git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
             test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TURBO_LEAN_COMMIT"
-            CARGO_TARGET_DIR="${RUNNER_TEMP}/turbo-lean-target" cargo install --path "$SRC_DIR/crates/turbo-lean" --root "$STAGE_ROOT" --locked --force
-            cp "$STAGE_ROOT/bin/turbo-lean" "$BIN_DIR/turbo-lean"
+            CARGO_TARGET_DIR="${RUNNER_TEMP}/turbo-lean-target" cargo build --release --locked --manifest-path "$SRC_DIR/Cargo.toml" -p turbo-lean
+            cp "${RUNNER_TEMP}/turbo-lean-target/release/turbo-lean" "$BIN_DIR/turbo-lean"
             echo "$TURBO_LEAN_COMMIT" > "$BIN_DIR/.commit"
             rm -rf "$SRC_DIR" "$STAGE_ROOT" "${RUNNER_TEMP}/turbo-lean-target"
           fi
@@ -216,13 +216,31 @@ jobs:
           export LIBRARY_PATH="$(cd desktop/lean && lean --print-prefix)/lib:${LIBRARY_PATH:-}"
           export LD_LIBRARY_PATH="$(cd desktop/lean && lean --print-prefix)/lib/lean:${LD_LIBRARY_PATH:-}"
           export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
+
+          LEAN_INC="$(cd desktop/lean && lean --print-prefix)/include"
+          CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig wayland-client xkbcommon)"
+          mkdir -p desktop/lean/.lake/build/c desktop/lean/.lake/build/lib desktop/lean/.lake/packages/lean-ui/lean/.lake/build/lib
+          OBJS=()
+          for f in desktop/lean/.lake/packages/lean-ui/c/*.c; do
+            EXTRA=""
+            if [ "$(basename "$f")" = "lean_ui_vulkan.c" ]; then
+              EXTRA="-ffp-contract=off"
+            fi
+            OBJ="desktop/lean/.lake/build/c/$(basename "${f%.c}.o")"
+            /usr/bin/clang -std=gnu11 -O2 -Wall -Wextra -Werror $EXTRA -fPIC -I"$LEAN_INC" -Idesktop/lean/.lake/packages/lean-ui/c $CFLAGS -c "$f" -o "$OBJ"
+            OBJS+=("$OBJ")
+          done
+          ar rcs desktop/lean/.lake/build/lib/liblean_ui_c.a "${OBJS[@]}"
+          cp desktop/lean/.lake/build/lib/liblean_ui_c.a desktop/lean/.lake/packages/lean-ui/lean/.lake/build/lib/liblean_ui_c.a
+
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            turbo-lean --no-daemon --no-telemetry --json build ScribeDesktop ScribeDesktopSpec --project-dir desktop/lean --trust-domain trusted || echo "::warning::turbo-lean CAS build fallback to lake build"
+          fi
+
           (cd desktop/lean && lake build ScribeDesktop ScribeDesktopSpec scribe-shell)
           LEANUI_WEBVIEW_BACKEND=software ./desktop/lean/.lake/build/bin/scribe-shell --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
           grep -Fq "scribe-shell self-test ok" "${RUNNER_TEMP}/scribe-self-test.txt"
-
-          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
-            turbo-lean --no-daemon --no-telemetry --json build --project-dir desktop/lean --trust-domain trusted || true
-          fi
+          turbo-lean --no-daemon --no-telemetry --json audit-spec --require-nonempty desktop/lean/ScribeDesktop/Spec.lean
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
@@ -308,5 +326,11 @@ jobs:
           rm -rf "$TURBO_LEAN_HOME"
           mkdir -p "$TURBO_LEAN_HOME"
           "$STAGE_DIR/turbo-lean" --version
-          "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted
-          "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json cache push --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --keep 5
+          IMPORT_JSON="$("$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json import "$STAGE_DIR/cache.tlpack" --allow-unattested-trusted)"
+          echo "$IMPORT_JSON"
+          IMPORTED_ACTIONS="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1]).get("imported_actions", 0))' "$IMPORT_JSON")"
+          if [ "$IMPORTED_ACTIONS" -gt 0 ]; then
+            "$STAGE_DIR/turbo-lean" --no-daemon --no-telemetry --json cache push --project-dir desktop/lean --repo Th0rgal/scribe --tag turbo-lean-cache --keep 5
+          else
+            echo "No portable CAS actions imported ($IMPORTED_ACTIONS); skipping rolling cache push."
+          fi

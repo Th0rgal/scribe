@@ -1,0 +1,14 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "«lean-ui»",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": ".lake/packages/lean-ui/lean",
+   "copy": false,
+   "configFile": "lakefile.lean"}],
+ "name": "«ScribeDesktop»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}
