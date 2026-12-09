@@ -164,7 +164,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@5482b1ef7ceda71c9784ea1750200af2ad11aa02
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@7fa70dcc0850a8e570caa89d2bc86568d01b6134
 
       - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
         shell: bash
@@ -264,8 +264,7 @@ jobs:
           STAGE_DIR="${RUNNER_TEMP}/scribe-cas-stage"
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
-          turbo-lean --no-daemon --no-telemetry --json export -o "$STAGE_DIR/cache.tlpack"
-          "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir desktop/lean --out "$STAGE_DIR/scope.json"
+          "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir desktop/lean --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
           cp "${{ steps.cas-client.outputs.binary }}" "$STAGE_DIR/turbo-lean"
           (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json turbo-lean > sha256sums.txt && cat sha256sums.txt)
 
