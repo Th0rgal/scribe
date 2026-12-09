@@ -278,7 +278,8 @@ jobs:
           STAGE_DIR="${RUNNER_TEMP}/scribe-cas-stage"
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
-          "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir desktop/lean --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
+          TURBO_LEAN_BIN="$(cd desktop/lean && elan which lean)" \
+            "${{ steps.cas-client.outputs.binary }}" --no-daemon cache scope --repo "$GITHUB_REPOSITORY" --project-dir desktop/lean --out "$STAGE_DIR/scope.json" --pack-out "$STAGE_DIR/cache.tlpack"
           (cd "$STAGE_DIR" && sha256sum cache.tlpack scope.json > sha256sums.txt && cat sha256sums.txt)
 
       - name: Upload cache pack artifact (main push only)
