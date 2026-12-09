@@ -164,7 +164,7 @@ jobs:
 
       - name: Install pinned cache transport
         id: cas-client
-        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@7fa70dcc0850a8e570caa89d2bc86568d01b6134
+        uses: Th0rgal/turbo-lean/.github/actions/install-cache-client@087cde5ec7db9d75be3067a0c88d9d12aeb7f31b
 
       - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
         shell: bash
