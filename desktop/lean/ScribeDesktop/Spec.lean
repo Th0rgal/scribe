@@ -16,6 +16,8 @@ Spec Card:
   - `toggleTheme_involution`
   - `toggleSidebar_when_not_resizing_involution`
   - `shiftSelect_includes_both_endpoints`
+  - `wpeMods_ctrl`, `wpeMods_shift`, `wpeMods_ctrl_shift`, `wpeMods_alt_super`
+  - `webStagePointDev_unit`, `ascii_text_not_forwarded`
 - Unchecked / TCB: `scribe-locald` loopback HTTP daemon and `leanui-webview-host` WPE IPC.
 -/
 namespace ScribeDesktop.Spec
@@ -90,5 +92,27 @@ theorem shiftSelect_includes_both_endpoints (s : ScribeState) (anc target : Stri
   rw [hsel]
   generalize visibleTreeOrder s = order at hmemA hmemT ⊢
   exact LeanUI.Kit.SelectionSpec.shiftClick_includes_both s.selection order anc target hanc hmemA hmemT
+
+/-- LeanUI Ctrl (bit 2) reaches WPE as `ORB_WV_MOD_CTRL` (bit 1), so Ctrl+C/V/X/A/Z are shortcuts. -/
+theorem wpeMods_ctrl : wpeMods 2 = 1 := by decide
+
+/-- LeanUI Shift (bit 1) reaches WPE as `ORB_WV_MOD_SHIFT` (bit 2), so Shift+Arrow extends selection. -/
+theorem wpeMods_shift : wpeMods 1 = 2 := by decide
+
+/-- Ctrl+Shift, Alt and Super survive the translation. -/
+theorem wpeMods_ctrl_shift : wpeMods 3 = 3 := by decide
+theorem wpeMods_alt_super : wpeMods 4 = 4 ∧ wpeMods 8 = 8 := by decide
+
+/-- At 1x with no sidebar the WPE stage point is the logical pixel itself. -/
+theorem webStagePointDev_unit (x y : Nat) :
+    webStagePointDev 120 0 ((x * 64 : Nat) : Int) ((y * 64 : Nat) : Int) = ((x : Int), (y : Int)) := by
+  simp only [webStagePointDev, show max 1 120 = 120 from rfl, Prod.mk.injEq]
+  push_cast
+  constructor <;> omega
+
+/-- Plain ASCII typing is never re-sent as `imeCommit` (it already arrives via keysym). -/
+theorem ascii_text_not_forwarded (c : Char) (h : c.val ≤ 127) :
+    forwardTextAsImeCommit (String.singleton c) = false := by
+  simp [forwardTextAsImeCommit, String.utf8ByteSize_singleton, Char.utf8Size, h]
 
 end ScribeDesktop.Spec

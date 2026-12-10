@@ -516,6 +516,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
   let st := a.ui
   let (vw, vh) := currentViewportLogical rt
   let sbLogW : Int := st.shellLayout.effectiveSidebarWidthPx
+  let sc := max 1 rt.wayland.scale120
+  let sbDevW := st.shellLayout.effectiveSidebarWidthDev sc
   let modalOpen := st.inlineRename.isSome || st.kitContextMenu.isSome || st.kitPalette.isOpen
 
   match ev with
@@ -554,10 +556,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       let dmg : Damage := if hov != st.hoveredHitId then some vp else none
       ({ a0 with ui := { st with hoveredHitId := hov } }, dmg)
     else
-      let webX : Int32 := Int32.ofInt (max 0 (lx - sbLogW))
-      let webY : Int32 := Int32.ofInt (max 0 ly)
+      let (wx, wy) := webStagePointDev sc sbDevW x y
       let a1 := enqueueWebInput { a0 with ui := { st with hoveredHitId := none } }
-                  (.pointerMove webX webY a0.modsHeld)
+                  (.pointerMove (Int32.ofInt wx) (Int32.ofInt wy) (wpeMods a0.modsHeld))
       (a1, if st.hoveredHitId.isSome then some vp else none)
 
   | .pointerButton x y btn down =>
@@ -697,11 +698,10 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       else (a0, none)
     -- 6. Pointer inside WPE Editorial Stage (`lx >= sbLogW`)
     else
-      let webX : Int32 := Int32.ofInt (max 0 (lx - sbLogW))
-      let webY : Int32 := Int32.ofInt (max 0 ly)
+      let (wx, wy) := webStagePointDev sc sbDevW x y
       let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
       let a1 := { a0 with ui := { st with webFocused := true } }
-      (enqueueWebInput a1 (.pointerButton webX webY wvBtn down a0.modsHeld), none)
+      (enqueueWebInput a1 (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn down (wpeMods a0.modsHeld)), none)
 
   | .activate _ =>
     (a, none)
@@ -720,7 +720,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       -- Forward sub-pixel scroll delta to WPE WebKit editorial canvas
       let dxPx : Int32 := Int32.ofInt ((dx * 165) / 6400)
       let dyPx : Int32 := Int32.ofInt ((dy * 165) / 6400)
-      (enqueueWebInput a (.scroll dxPx dyPx a.modsHeld 0), none)
+      (enqueueWebInput a (.scroll dxPx dyPx (wpeMods a.modsHeld) 0), none)
 
   | .scrollStop isFinger =>
     if !modalOpen && a.pointerLogX < sbLogW then
@@ -736,7 +736,8 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       (refreshCaches { a with ui := { st with inlineRename := some (ir.insertText utf8) } }, some vp)
     else if st.kitPalette.isOpen then
       (refreshCaches { a with ui := { st with kitPalette := st.kitPalette.insertText utf8 } }, some vp)
-    else if st.webFocused && a.webImeCaret.isSome then
+    else if st.webFocused && a.webImeCaret.isSome && forwardTextAsImeCommit utf8 then
+      -- Plain ASCII already reaches WebKit through the keysym path; only forward composed text.
       (enqueueWebInput a (.imeCommit 0 0 utf8), none)
     else (a, none)
 
@@ -771,7 +772,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     let a0 := { a with modsHeld := nextHeldMods effMods sym state }
     if state == .released then
       if st.webFocused && !modalOpen then
-        (enqueueWebInput a0 (.keysym sym false effMods), none)
+        (enqueueWebInput a0 (.keysym sym false (wpeMods effMods)), none)
       else (a0, none)
     else
       let shift := (effMods &&& 1) != 0
@@ -821,7 +822,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
         (enqueueBg (refreshCaches { a0 with ui := reduce st .clearSelection }) (.deletePaths targets), some vp)
       -- 5. Forward to WPE editorial canvas (`Cmd+N`, `Cmd+/`, `Cmd+K` Copilot, typing in Markdown editor)
       else
-        (enqueueWebInput { a0 with ui := { st with webFocused := true } } (.keysym sym true effMods), none)
+        (enqueueWebInput { a0 with ui := { st with webFocused := true } } (.keysym sym true (wpeMods effMods)), none)
 
   | _ => (a, none)
 
@@ -923,7 +924,19 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Second Escape should clear Cut dimming and collapse multi-selection"
     return 1
 
-  -- 3. Verify `LeanUI.WebView` IPC / fallback contract
+  -- 3. Verify WPE markdown-editor input encoding (`ORB_WV_MOD_*` bits, device-px pointer, no doubled ASCII)
+  if wpeMods 2 != 1 || wpeMods 1 != 2 || wpeMods 3 != 3 || wpeMods 0x0C != 0x0C then
+    IO.eprintln "FAIL: LeanUI→WPE modifier translation (Ctrl+C/V/X/A/Z, Shift+Arrow selection)"
+    return 1
+  -- 1.6x (scale120=192), 220px sidebar → 352 device px; pointer at logical (400, 100)
+  if webStagePointDev 192 352 (400 * 64) (100 * 64) != (288, 160) then
+    IO.eprintln s!"FAIL: WPE stage pointer must be device px, got {webStagePointDev 192 352 (400 * 64) (100 * 64)}"
+    return 1
+  if forwardTextAsImeCommit "a" || !forwardTextAsImeCommit "é" then
+    IO.eprintln "FAIL: ASCII text must not be re-sent as imeCommit (doubled characters)"
+    return 1
+
+  -- 4. Verify `LeanUI.WebView` IPC / fallback contract
   WebView.selfTest
 
   IO.println s!"scribe-shell self-test ok (rows={rows.size}, editorialDark=#131110, editorialLight=#FBFAF6, lightSidebar=0xF6F6F4DB)"

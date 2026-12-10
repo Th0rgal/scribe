@@ -396,4 +396,27 @@ def reduce (st : ScribeState) (act : ScribeAction) : ScribeState :=
     else
       { st with selection := st.selection.escapeReset }
 
+-- =============================================================================
+-- WPE input encoding (`leanui-webview-host` contract, `ORB_WV_MOD_*` / device px)
+-- =============================================================================
+
+/-- Translate LeanUI modifier bits (Shift=1, Ctrl=2, Alt=4, Super=8) into the WPE / `ORB_WV_MOD_*`
+encoding expected by `leanui-webview-host` (Ctrl=1, Shift=2, Alt=4, Meta=8). Sending LeanUI bits
+verbatim turns Ctrl+C/V/X/A/Z into Shift+letter (literal text) and Shift+Arrow into Ctrl+Arrow
+(no selection extension) inside the WPE markdown editor. -/
+def wpeMods (m : UInt32) : UInt32 :=
+  (if m &&& 1 != 0 then 2 else 0) ||| (if m &&& 2 != 0 then 1 else 0) ||| (m &&& 0xC)
+
+/-- Map a Wayland pointer position (1/64 logical px sub-units) to the WPE stage's device-pixel space.
+The host divides by its own `wpe_scale` and zooms the page by `scale120`, so it expects device px
+relative to the stage origin (right of the `sbDevW`-wide native sidebar), not logical px. -/
+def webStagePointDev (scale120 : Nat) (sbDevW : Nat) (x y : Int) : Int × Int :=
+  let sc : Int := (max 1 scale120 : Nat)
+  (max 0 (x * sc / (64 * 120) - (sbDevW : Int)), max 0 (y * sc / (64 * 120)))
+
+/-- Committed text forwarded to WPE as `imeCommit`. Plain ASCII typing already reaches WebKit via
+the keysym path, so forwarding it again would insert every character twice. -/
+def forwardTextAsImeCommit (utf8 : String) : Bool :=
+  utf8.utf8ByteSize > 1
+
 end ScribeDesktop
