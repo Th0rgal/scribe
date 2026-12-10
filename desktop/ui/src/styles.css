@@ -446,19 +446,15 @@ html, body, #root {
 .workspace.mode-edit .preview { display: none; }
 .workspace.mode-preview .editor { display: none; }
 
+/* CodeMirror host; padding, font and colours live in MarkdownEditor's theme. */
 .editor {
   flex: 1;
   width: 100%;
   height: 100%;
-  border: none;
-  outline: none;
-  resize: none;
-  padding: 24px 32px;
+  min-height: 0;
+  overflow: hidden;
   background: transparent;
   color: var(--fg);
-  font-family: "Lilex", "JetBrains Mono", ui-monospace, monospace;
-  font-size: 14px;
-  line-height: 1.65;
 }
 
 .preview {

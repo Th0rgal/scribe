@@ -28,6 +28,29 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
         except Exception:
             pass
 
+    # Editor autosaves arrive every few hundred ms while typing; push to
+    # Hindsight only once the note has been quiet for a few seconds instead of
+    # spawning one sync thread per keystroke burst.
+    sync_debounce_s = 4.0
+    pending_lock = threading.Lock()
+    pending_timers: dict[str, threading.Timer] = {}
+
+    def _schedule_sync(rel_path: str, title: str, markdown: str, is_voice: bool) -> None:
+        def fire() -> None:
+            with pending_lock:
+                if pending_timers.get(rel_path) is timer:
+                    del pending_timers[rel_path]
+            _bg_sync(rel_path, title, markdown, is_voice)
+
+        timer = threading.Timer(sync_debounce_s, fire)
+        timer.daemon = True
+        with pending_lock:
+            prev = pending_timers.get(rel_path)
+            if prev is not None:
+                prev.cancel()
+            pending_timers[rel_path] = timer
+        timer.start()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
             return
@@ -200,11 +223,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 rel = body.get("rel_path", "")
                 md = body.get("markdown", "")
                 note = store.write_note(rel, md)
-                threading.Thread(
-                    target=_bg_sync,
-                    args=(note["rel_path"], note["title"], note["markdown"], note["is_voice"]),
-                    daemon=True,
-                ).start()
+                _schedule_sync(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
                 self._send_json(note)
                 return
 

@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import mermaid from "mermaid";
 import { extractMathSpans } from "./mathParser";
 import { renderKatexSafe } from "./katexRender";
+import { MarkdownEditor, type MarkdownEditorApi } from "./MarkdownEditor";
 
 mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
 
@@ -217,7 +218,10 @@ export function App() {
   let recTimer: number | undefined;
   let searchInputRef: HTMLInputElement | undefined;
   let newNoteInputRef: HTMLInputElement | undefined;
-  let editorRef: HTMLTextAreaElement | undefined;
+  // The editor document lives in CodeMirror; `markdown()` is only refreshed on
+  // load/save so keystrokes never re-render Solid state or the preview.
+  let editorApi: MarkdownEditorApi | undefined;
+  let pendingSavePath: string | null = null;
   let copilotInputRef: HTMLInputElement | undefined;
   let copilotMessagesRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
@@ -336,9 +340,12 @@ export function App() {
     setCutTargets((prev) => (prev.length === 0 ? prev : prev.filter((p) => valid.has(p))));
   });
 
-  const previewHtml = createMemo(() =>
-    renderMarkdownWithKatex(viewingPhoneLive() ? phoneMarkdown() : markdown())
-  );
+  // Only render the (expensive) KaTeX/markdown preview when it is visible.
+  const previewHtml = createMemo(() => {
+    if (viewingPhoneLive()) return renderMarkdownWithKatex(phoneMarkdown());
+    if (mode() !== "preview") return "";
+    return renderMarkdownWithKatex(markdown());
+  });
   const detectedSpeakers = createMemo(() => (currentIsVoice() ? detectSpeakers(markdown()) : []));
 
   function pushNav(kind: "note" | "file", path: string) {
@@ -412,7 +419,7 @@ export function App() {
       await fetchNotes();
       await openNote(note.rel_path);
       setMode("edit");
-      requestAnimationFrame(() => editorRef?.focus());
+      requestAnimationFrame(() => editorApi?.focus());
     }
   }
 
@@ -420,7 +427,7 @@ export function App() {
     const next = mode() === "preview" ? "edit" : "preview";
     setMode(next);
     if (next === "edit") {
-      requestAnimationFrame(() => editorRef?.focus());
+      requestAnimationFrame(() => editorApi?.focus());
     }
   }
 
@@ -501,15 +508,20 @@ export function App() {
   }
 
   async function openNote(relPath: string, recordHistory = true) {
+    // Persist edits to the note we are leaving before the editor is reused
+    // (awaited so a reload of the same note can't read stale content).
+    await flushSave();
     setViewingPhoneLive(false);
     setSelectedFile(null);
     setCanvasView("note");
     const res = await fetch(`/api/note?path=${encodeURIComponent(relPath)}`);
     if (!res.ok) return;
     const note = await res.json();
+    const sameNote = currentPath() === note.rel_path;
     setCurrentPath(note.rel_path);
     setCurrentIsVoice(Boolean(note.is_voice));
     setMarkdown(note.markdown || "");
+    editorApi?.load(note.markdown || "", sameNote);
     setAudioPath(note.audio_rel_path || null);
     setRelabelSource(null);
     const parentDir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
@@ -606,18 +618,75 @@ export function App() {
     requestAnimationFrame(() => insertSnippet(snippet));
   }
 
-  async function saveCurrent(md: string) {
+  function scheduleSave() {
     const p = currentPath();
     if (!p) return;
-    setSyncText("○ Syncing to thomas/scribe...");
-    const res = await fetch("/api/note", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ rel_path: p, markdown: md }),
+    pendingSavePath = p;
+    clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(flushSave, 450);
+  }
+
+  /** Write the pending edit (if any) to the note it was made in, right now. */
+  function flushSave(): Promise<void> {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    const p = pendingSavePath;
+    if (!p || !editorApi) return Promise.resolve();
+    pendingSavePath = null;
+    const md = editorApi.getDoc();
+    if (currentPath() === p) setMarkdown(md);
+    return saveNote(p, md);
+  }
+
+  // Any switch to preview (toolbar, shortcut, phone live…) renders the latest text.
+  createEffect(() => {
+    if (mode() === "preview") void flushSave();
+  });
+
+  function discardPendingSave(relPath: string) {
+    if (pendingSavePath && (pendingSavePath === relPath || pendingSavePath.startsWith(`${relPath}/`))) {
+      clearTimeout(saveTimer);
+      pendingSavePath = null;
+    }
+  }
+
+  function patchTreeNote(nodes: TreeNode[], note: TreeNode): TreeNode[] {
+    let changed = false;
+    const next = nodes.map((n) => {
+      if (n.type === "note" && n.rel_path === note.rel_path) {
+        changed = true;
+        return { ...n, title: note.title, preview: note.preview, updated_at: note.updated_at, synced: note.synced };
+      }
+      if (n.children) {
+        const kids = patchTreeNote(n.children, note);
+        if (kids !== n.children) {
+          changed = true;
+          return { ...n, children: kids };
+        }
+      }
+      return n;
     });
-    if (res.ok) {
-      setSyncText("● Synced to thomas/scribe");
-      fetchNotes();
+    return changed ? next : nodes;
+  }
+
+  async function saveNote(relPath: string, md: string) {
+    setSyncText("○ Syncing to thomas/scribe...");
+    try {
+      const res = await fetch("/api/note", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rel_path: relPath, markdown: md }),
+      });
+      if (res.ok) {
+        const note = await res.json();
+        setSyncText("● Saved · syncing to thomas/scribe");
+        // Update just this row (title/preview) instead of reloading the whole tree.
+        setTreeNodes((prev) => patchTreeNote(prev, { ...note, type: "note", name: note.rel_path.split("/").pop() }));
+      } else {
+        setSyncText("✕ Save failed");
+      }
+    } catch {
+      setSyncText("✕ Save failed (offline)");
     }
   }
 
@@ -633,7 +702,7 @@ export function App() {
       await fetchNotes();
       await openNote(note.rel_path);
       setMode("edit");
-      requestAnimationFrame(() => editorRef?.focus());
+      requestAnimationFrame(() => editorApi?.focus());
     }
   }
 
@@ -648,11 +717,13 @@ export function App() {
   }
 
   async function deleteNoteByPath(relPath: string) {
+    discardPendingSave(relPath);
     await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
     if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
       setCurrentPath(null);
       setCurrentIsVoice(false);
       setMarkdown("");
+      editorApi?.load("");
       setAudioPath(null);
     }
     if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
@@ -665,11 +736,13 @@ export function App() {
   async function deleteSelectedPaths(paths: string[]) {
     if (paths.length === 0) return;
     for (const relPath of paths) {
+      discardPendingSave(relPath);
       await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
       if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
         setCurrentPath(null);
         setCurrentIsVoice(false);
         setMarkdown("");
+        editorApi?.load("");
         setAudioPath(null);
       }
       if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
@@ -842,20 +915,8 @@ export function App() {
   }
 
   function insertSnippet(snippet: string) {
-    const el = editorRef;
-    if (!el) return;
-    const start = el.selectionStart ?? markdown().length;
-    const end = el.selectionEnd ?? start;
-    const cur = markdown();
-    const next = cur.slice(0, start) + snippet + cur.slice(end);
-    setMarkdown(next);
-    clearTimeout(saveTimer);
-    saveTimer = window.setTimeout(() => saveCurrent(next), 450);
-    requestAnimationFrame(() => {
-      el.focus();
-      const pos = start + snippet.length;
-      el.setSelectionRange(pos, pos);
-    });
+    // Goes through CodeMirror as a normal edit, so Ctrl+Z undoes it.
+    editorApi?.insert(snippet);
   }
 
   function toggleCopilot() {
@@ -992,6 +1053,8 @@ export function App() {
         setCutTargets([]);
         return;
       }
+      // CodeMirror already handled this key (e.g. Ctrl+F opens its in-note search).
+      if (e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key === "/") {
         e.preventDefault();
@@ -1018,7 +1081,10 @@ export function App() {
     };
     const phoneTimer = window.setInterval(pollPhoneLive, 1000);
     window.addEventListener("keydown", onKeyDown);
+    const onBeforeUnload = () => void flushSave();
+    window.addEventListener("beforeunload", onBeforeUnload);
     onCleanup(() => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("keydown", onKeyDown);
       clearInterval(recTimer);
       clearInterval(phoneTimer);
@@ -1643,16 +1709,17 @@ export function App() {
               </Show>
 
               <section class={`workspace mode-${mode()}`}>
-                <textarea
-                  ref={editorRef}
-                  class="editor"
-                  value={markdown()}
+                <MarkdownEditor
+                  initialDoc={markdown()}
                   placeholder="Write in Markdown & LaTeX ($E = mc^2$)..."
-                  onInput={(e) => {
-                    const v = e.currentTarget.value;
-                    setMarkdown(v);
-                    clearTimeout(saveTimer);
-                    saveTimer = window.setTimeout(() => saveCurrent(v), 450);
+                  onReady={(api) => {
+                    editorApi = api;
+                  }}
+                  onChange={scheduleSave}
+                  onBlur={() => void flushSave()}
+                  onDispose={() => {
+                    void flushSave();
+                    editorApi = undefined;
                   }}
                 />
                 <article class="preview" innerHTML={previewHtml()} />
