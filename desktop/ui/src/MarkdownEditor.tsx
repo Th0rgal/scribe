@@ -2,6 +2,8 @@ import { onCleanup, onMount } from "solid-js";
 import { Annotation, EditorState, type Extension } from "@codemirror/state";
 import {
   EditorView,
+  ViewPlugin,
+  type ViewUpdate,
   drawSelection,
   dropCursor,
   highlightActiveLine,
@@ -43,6 +45,8 @@ const editorTheme = EditorView.theme({
   },
   ".cm-line": { padding: "0" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--fg-strong)", borderLeftWidth: "2px" },
+  "& .cm-cursorLayer": { animation: "none !important" },
+  "&.cm-blinkOff .cm-cursorLayer": { visibility: "hidden" },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
     { backgroundColor: "color-mix(in srgb, var(--blue) 28%, transparent)" },
   ".cm-activeLine": { backgroundColor: "var(--surface-hover)" },
@@ -97,6 +101,34 @@ const markdownHighlight = HighlightStyle.define([
   { tag: [t.number, t.bool, t.atom], color: "var(--amber)" },
 ]);
 
+const BLINK_MS = 600;
+
+/** Blinks the cursor layer with a timer: on for BLINK_MS, off for BLINK_MS,
+ * solid again right after any selection change or focus, idle when blurred. */
+const timerCursorBlink = ViewPlugin.fromClass(
+  class {
+    timer = 0;
+    constructor(readonly view: EditorView) {
+      this.restart();
+    }
+    update(u: ViewUpdate) {
+      if (u.selectionSet || u.focusChanged || u.docChanged) this.restart();
+    }
+    restart() {
+      clearInterval(this.timer);
+      this.timer = 0;
+      const dom = this.view.dom;
+      dom.classList.remove("cm-blinkOff");
+      if (!this.view.hasFocus) return;
+      this.timer = window.setInterval(() => dom.classList.toggle("cm-blinkOff"), BLINK_MS);
+    }
+    destroy() {
+      clearInterval(this.timer);
+      this.view.dom.classList.remove("cm-blinkOff");
+    }
+  }
+);
+
 /** Imperative handle the app uses instead of a reactive `value` prop: the
  * document lives in CodeMirror, so typing never re-renders Solid state. */
 export interface MarkdownEditorApi {
@@ -129,7 +161,12 @@ export function editorExtensions(props: Pick<MarkdownEditorProps, "placeholder" 
   return [
     highlightSpecialChars(),
     history(),
-    drawSelection(),
+    // CodeMirror's CSS blink animation makes WPE WebKit render frames nonstop
+    // (every vblank in Scribe, thousands per second unthrottled), which keeps
+    // the whole web -> Lean pipeline busy and makes selection feel slow. The
+    // cursor blinks from a timer instead: two repaints per period.
+    drawSelection({ cursorBlinkRate: 0 }),
+    timerCursorBlink,
     dropCursor(),
     EditorState.allowMultipleSelections.of(true),
     indentOnInput(),

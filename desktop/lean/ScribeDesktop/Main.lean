@@ -1256,6 +1256,8 @@ def main (args : List String) : IO UInt32 := do
         (pollFrame := fun rt => do
           let mut app := rt.app
           let mut dirty := false
+          -- A new web frame only repaints the stage: the sidebar stays as it was.
+          let mut webDirty := false
           let nowMs ← IO.monoMsNow
 
           -- 1. Keep WPE viewport synced to `(devW - sbDevW, devH, scale120)`
@@ -1375,7 +1377,7 @@ def main (args : List String) : IO UInt32 := do
                   webGen := nextGen
                   takenAtFrame := rt.framesRendered
                   retiring := retiring }
-                dirty := true
+                webDirty := true
 
           -- 6. Step sidebar kinetic scroll coasting & spinner animation
           if app.ui.sidebarScroll.coasting then
@@ -1386,7 +1388,9 @@ def main (args : List String) : IO UInt32 := do
             app := { app with spinnerPhase := (app.spinnerPhase + 1) % 60 }
             dirty := true
 
-          return (app, if dirty then some rt.viewportDeviceRect else none))
+          let stageRect : Rect := ⟨(min bw sbDev : Nat), 0, stageDev, max 1 bh⟩
+          return (app, if dirty then some rt.viewportDeviceRect
+                       else if webDirty then some stageRect else none))
         (hasProducer := fun _ => true)
         (wakeFd := some wakeFd)
         (workPending := fun a => !a.pendingBg.isEmpty || !a.pendingWeb.isEmpty)

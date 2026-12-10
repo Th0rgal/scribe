@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     lean-ui = {
-      url = "github:Th0rgal/lean-ui/91f00f9bb8ff4e1cae51edb3e0dd6d1c8b4229ef";
+      url = "github:Th0rgal/lean-ui/1e99445f3c449df9ecc09600e47b534315dabc3e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
