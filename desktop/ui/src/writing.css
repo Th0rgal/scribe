@@ -1,0 +1,27 @@
+.cm-live-diagram { display: inline-block; vertical-align: top; width: 100%; color: var(--fg-muted); font: 13px/30px 'IBM Plex Sans', sans-serif; }
+.cm-live-diagram summary { cursor: pointer; }
+.cm-live-diagram svg { max-width: 100%; height: auto; }
+.canvas { position: relative; container-type: inline-size; }
+.canvas .canvas-bar { border: none; padding-block: 0; min-height: 44px; height: 44px; gap: 8px; position: relative; z-index: 20; }
+[data-native-shell="true"] .canvas .canvas-bar { height: 36px; min-height: 36px; }
+.canvas-bar .mode-btn, .note-crumb button, .note-options button, .note-options summary {
+  color: var(--fg-muted); background: transparent; border: 0; font: inherit; font-size: 13px;
+  cursor: pointer; border-radius: 6px; padding: 6px 8px; white-space: nowrap;
+}
+.canvas-bar .mode-btn:hover, .canvas-bar .mode-btn.active, .note-crumb button:hover, .note-options button:hover, .note-options summary:hover { background: var(--surface-hover); color: var(--fg-strong); }
+.note-crumb { display: flex; align-items: center; gap: 5px; font-size: 13px; min-width: 0; color: var(--fg-subtle); }
+.note-crumb strong,.note-crumb button { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.note-crumb button { max-width: 35cqw; flex-shrink: 0; }
+.note-crumb strong { color: var(--fg); font-weight: 500; padding-left: 6px; }
+.note-options { position: relative; }
+.note-options summary { display: flex; align-items: center; height: 29px; font-size: 19px; font-weight: bold; list-style: none; }
+.note-options summary::-webkit-details-marker { display:none; }
+.note-options > div { position: absolute; top: 100%; right: 0; width: 202px; background: var(--surface-card); border: 1px solid var(--border); padding: 5px; border-radius: 10px; box-shadow: 0 8px 26px #0002; }
+.note-options button { width: 100%; display: flex; justify-content: space-between; color: var(--fg); }
+.note-options kbd { color: var(--fg-muted); }
+.note-options button.danger { color: var(--red); margin-top: 5px; }
+.writing.quiet .et-plus { visibility: hidden; }
+.writing.quiet .canvas-bar { opacity: 0; pointer-events: none; }
+.writing.quiet .canvas-bar:focus-within { opacity: 1; pointer-events: auto; }
+.writing-stats { position: absolute; bottom: 10px; right: 16px; background: var(--surface); padding: 4px 8px; border-radius: 6px; font-size: 12px; color: var(--fg-muted); pointer-events: none; }
+@container (width < 460px) { .mode-tabs .mode-btn span, .note-crumb button, .note-crumb span { display: none; } .canvas .mode-tabs {gap: 0;} }

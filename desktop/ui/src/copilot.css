@@ -1,0 +1,35 @@
+.copilot-pane.editorial {
+  --prose: "Michelangelus", "Source Serif 4", Georgia, serif;
+  color: var(--fg);
+  background: var(--surface);
+  min-height: 0;
+}
+.editorial .copilot-header { padding: 14px 16px; font-size: 14px; color: var(--fg-strong); }
+.editorial .copilot-messages { padding: 20px 17px; gap: 20px; min-height: 0; }
+.editorial .copilot-msg { overflow-wrap: anywhere; flex: none; user-select: text; }
+.editorial .copilot-msg.user { background: var(--surface-card); border: none; border-radius: 12px 12px 3px 12px; }
+.editorial .copilot-msg.assistant .copilot-msg-body, .cp-intro { font: 16px/1.58 var(--prose); }
+.cp-intro { color: var(--fg-stone); margin: auto 4px; }
+.cp-intro h3 { font: 24px/1.2 var(--prose); color: var(--fg-strong); margin: 0 0 10px; }
+.editorial .copilot-msg-body :is(h1,h2,h3) { font: 600 18px/1.35 var(--prose); }
+.editorial .copilot-msg-body :is(pre, code) { font-size: 12px; background: var(--surface-card); }
+.editorial pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; border-radius: 6px; }
+.editorial details, .cp-status, .cp-scope, .editorial small { color: var(--fg-muted); font: 12px/1.5 system-ui, sans-serif; }
+.editorial summary { cursor: pointer; margin-bottom: 6px; }
+.editorial details ol { padding-left: 18px; }
+.editorial details code { display: block; color: var(--fg-stone); }
+.cp-actions, .cp-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cp-actions { margin-top: 9px; }
+.editorial button:not(.orb-send-btn) { cursor: pointer; color: var(--fg-stone); background: transparent; padding: 5px 7px; border: 0; border-radius: 6px; font: 12px system-ui, sans-serif; }
+.editorial button:not(.orb-send-btn):hover, .editorial button[aria-pressed=true] { background: var(--surface-hover); color: var(--fg-strong); }
+.editorial button:disabled { opacity: .5; cursor: default; }
+.editorial button:focus-visible { outline: 2px solid var(--blue); }
+.cp-scope, .cp-status, .cp-review { padding: 8px 14px; border-top: 1px solid var(--border); }
+.cp-status { overflow-wrap: anywhere; }
+.cp-review { max-height: 42%; overflow: auto; font-size: 13px; }
+.cp-review pre { font-size: 12px; margin: 5px 0 10px; background: color-mix(in srgb, var(--change) 9%, transparent); border-left: 2px solid var(--change); }
+.cp-review .before { --change: var(--red); }
+.cp-review .after { --change: var(--green); }
+.editorial .copilot-input-row { border: none; padding: 0 14px 14px; }
+.editorial .copilot-input-row input { min-width: 0; background: var(--surface-card); }
+.cp-plain { white-space: pre-wrap; }

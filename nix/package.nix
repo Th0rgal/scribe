@@ -149,6 +149,7 @@ stdenv.mkDerivation {
       --suffix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ vulkan-loader ]}:/run/opengl-driver/lib"
 
     install -m 0644 nix/launch-ui.py "$out/share/scribe/launch-ui.py"
+    ln -s "${scribe-locald}/${python3.sitePackages}/scribe_daemon" "$out/share/scribe/scribe_daemon"
     cat > "$out/bin/scribe" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail

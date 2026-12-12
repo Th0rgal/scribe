@@ -1,16 +1,41 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import mermaid from "mermaid";
-import { extractMathSpans } from "./mathParser";
-import { renderKatexSafe } from "./katexRender";
+import { isolateHistory } from "@codemirror/commands";
+import "./copilot.css";
+import { renderMarkdownWithKatex } from "./renderMarkdown";
+import { EditorTools } from "./EditorTools";
+import { liveMode, livePreview } from "./LivePreview";
+import "./writing.css";
 import { MarkdownEditor, type MarkdownEditorApi } from "./MarkdownEditor";
 
 mermaid.initialize({ startOnLoad: false, theme: "dark", securityLevel: "strict" });
 
+interface CopilotRange {
+  context: number;
+  revision: number;
+  from: number;
+  to: number;
+  text: string;
+}
+
 interface CopilotMsg {
   role: "user" | "assistant";
   content: string;
+  context: number;
+  selection?: CopilotRange;
   tools?: string[];
+  error?: boolean;
 }
+
+const copilotToolLabels: Record<string, string> = {
+  note_read_current: "Read the open note",
+  note_edit_current: "Requested a text edit",
+  note_replace_current: "Requested a full rewrite",
+  note_create: "Requested a new note",
+  note_search: "Searched local notes",
+  hindsight_recall: "Queried Hindsight memory",
+  phone_live_read: "Read the live phone transcript",
+};
 
 interface NoteMeta {
   rel_path: string;
@@ -57,62 +82,6 @@ function escapeHtml(s: string): string {
 
 function stripFrontmatter(md: string): string {
   return md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "");
-}
-
-function renderMarkdownWithKatex(md: string, keepBlankLines = false): string {
-  const clean = stripFrontmatter(md);
-  const spans = extractMathSpans(clean);
-  let out = "";
-  let cursor = 0;
-  for (const sp of spans) {
-    out += formatPlainMarkdown(clean.slice(cursor, sp.rawStart), keepBlankLines);
-    const rendered = renderKatexSafe(sp.tex, sp.display);
-    out += sp.display
-      ? `<div class="katex-display-wrap">${rendered.html}</div>`
-      : `<span class="katex-inline-wrap">${rendered.html}</span>`;
-    cursor = sp.rawEnd;
-  }
-  out += formatPlainMarkdown(clean.slice(cursor), keepBlankLines);
-  return out;
-}
-
-function formatPlainMarkdown(chunk: string, keepBlankLines: boolean): string {
-  const blocks: string[] = [];
-  const stash = (htmlBlock: string) => {
-    const idx = blocks.length;
-    blocks.push(htmlBlock);
-    return `\u0000BLOCK_${idx}\u0000`;
-  };
-
-  // Extract fenced blocks BEFORE newline-to-<br/> conversion so Mermaid & code keep real newlines
-  let text = chunk.replace(/```mermaid\r?\n([\s\S]*?)```/g, (_, code) => {
-    const encoded = encodeURIComponent(code.trim());
-    return stash(`<div class="mermaid-wrap" data-mermaid="${encoded}"><div class="mermaid-loading">Rendering diagram…</div></div>`);
-  });
-  text = text.replace(/```[\w-]*\r?\n([\s\S]*?)```/g, (_, code) => {
-    return stash(`<pre><code>${escapeHtml(code.replace(/\n$/, ""))}</code></pre>`);
-  });
-
-  let html = escapeHtml(text);
-  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
-  html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawUrl) => {
-    const u = rawUrl.trim();
-    const src = /^(https?:|data:|\/api\/)/.test(u) ? u : `/api/file/${encodeFilePath(u.replace(/^\.\//, ""))}`;
-    return `<img class="md-img" src="${src}" alt="${alt}" />`;
-  });
-  html = html.replace(/^### (.+)$/gm, "<h3>$1</h3>");
-  html = html.replace(/^## (.+)$/gm, "<h2>$1</h2>");
-  html = html.replace(/^# (.+)$/gm, "<h1>$1</h1>");
-  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  html = html.replace(/^- \[x\] (.+)$/gm, "<div class=\"md-li\">☑ $1</div>");
-  html = html.replace(/^- \[ \] (.+)$/gm, "<div class=\"md-li\">☐ $1</div>");
-  html = html.replace(/^- (.+)$/gm, "<div class=\"md-li\">• $1</div>");
-  html = html.replace(/\n\n+/g, "<br/><br/>").replace(/\n/g, "<br/>");
-  // A block already ends its line. Preserve a second break for an actual blank line.
-  html = html.replace(/(<\/h[1-3]>|<\/div>)<br\/>(<br\/>)?/g, keepBlankLines ? "$1$2" : "$1");
-  html = html.replace(/\u0000BLOCK_(\d+)\u0000/g, (_, i) => blocks[Number(i)] || "");
-  return html;
 }
 
 function detectSpeakers(md: string): string[] {
@@ -175,7 +144,13 @@ export function App() {
   const [copilotMsgs, setCopilotMsgs] = createSignal<CopilotMsg[]>([]);
   const [copilotInput, setCopilotInput] = createSignal("");
   const [copilotBusy, setCopilotBusy] = createSignal(false);
-  const [canUndoCopilot, setCanUndoCopilot] = createSignal(false);
+  const [copilotUndo, setCopilotUndo] = createSignal<{ path: string; token?: string }>();
+  const [copilotNotice, setCopilotNotice] = createSignal("");
+  const [selectionOnly, setSelectionOnly] = createSignal(false);
+  const [copilotReview, setCopilotReview] = createSignal<{ target: CopilotRange; message: CopilotMsg }>();
+  const [copilotContext, setCopilotContext] = createSignal(0);
+  const copilotRevisions = new WeakMap<object, number>();
+  let nextRevision = 0;
   const detectInitialTheme = (): "dark" | "light" => {
     const injected = (window as unknown as Record<string, unknown>).__SCRIBE_SYSTEM_THEME__;
     if (injected === "light" || injected === "dark") return injected;
@@ -231,7 +206,7 @@ export function App() {
   createEffect(() => {
     const t = theme();
     document.documentElement.dataset.theme = t;
-    mermaid.initialize({ startOnLoad: false, theme: t === "dark" ? "dark" : "default", securityLevel: "loose" });
+    mermaid.initialize({ startOnLoad: false, theme: t === "dark" ? "dark" : "default", securityLevel: "strict" });
   });
 
   function renderMermaidDiagrams() {
@@ -378,7 +353,9 @@ export function App() {
     requestAnimationFrame(() => searchInputRef?.focus());
   }
 
+  const [extractedText, setExtractedText] = createSignal('');
   function openNewNoteComposer(folder = activeFolder()) {
+    setExtractedText('');
     setViewingPhoneLive(false);
     setSelectedFile(null);
     setNewNoteFolder(folder);
@@ -407,8 +384,8 @@ export function App() {
     });
     if (res.ok) {
       const note = await res.json();
-      if (lines.length > 1) {
-        const body = `# ${title}\n\n${lines.slice(1).join("\n").trim()}\n`;
+      if (lines.length > 1 || extractedText()) {
+        const body = `# ${title}\n\n${extractedText() || lines.slice(1).join("\n").trim()}\n`;
         await fetch("/api/note", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -421,6 +398,62 @@ export function App() {
       setMode("edit");
       requestAnimationFrame(() => editorApi?.focus());
     }
+  }
+
+  const [editor, setEditor] = createSignal<MarkdownEditorApi>();
+  const [raw, setRaw] = createSignal(false);
+  const [focusMode, setFocusMode] = createSignal(false);
+  const [quiet, setQuiet] = createSignal(false);
+  const [stats, setStats] = createSignal(false);
+  let options: HTMLDetailsElement | undefined;
+  const title = createMemo(() => stripFrontmatter(markdown()).match(/^#\s+(.+)$/m)?.[1]?.trim()
+    || currentPath()?.split('/').pop()?.replace(/\.md$/i, '') || 'Untitled');
+  const wordCount = createMemo(() => (stats() || focusMode())
+    ? stripFrontmatter(markdown()).match(/[\p{L}\p{N}]+(?:['’\-][\p{L}\p{N}]+)*/gu)?.length ?? 0 : 0);
+  function toggleFocus() {
+    const enabled = !focusMode();
+    setFocusMode(enabled);
+    setQuiet(enabled);
+    postToNativeShell({ command: 'writing_focus', enabled });
+    if (mode() === 'edit') editorApi?.focus();
+  }
+  createEffect(() => {
+    if (canvasView() !== 'note' && focusMode()) toggleFocus();
+  });
+  function toggleRaw() {
+    setRaw(!raw());
+    editorApi?.focus();
+  }
+  createEffect(() => {
+    const view = editor()?.view;
+    if (view) view.dispatch({ effects: liveMode.reconfigure(raw() ? [] : livePreview) });
+  });
+  function extractSelection() {
+    const state = editorApi?.view.state;
+    if (!state || state.selection.main.empty) return;
+    const {from, to} = state.selection.main;
+    openNewNoteComposer();
+    setExtractedText(state.sliceDoc(from, to));
+  }
+  function previewClick(event: MouseEvent) {
+    const target = event.target as HTMLElement;
+    const wiki = target.closest<HTMLElement>('[data-wiki]')?.dataset.wiki;
+    if (wiki) {
+      event.preventDefault();
+      const note = allItems().find(n => n.type === 'note' && [n.title,n.rel_path,n.name,n.name.replace(/\.md$/i,'')].includes(wiki));
+      if (note) void openNote(note.rel_path);
+      else { openSearchOverlay(); setSearchQuery(wiki); }
+      return;
+    }
+    const number = Number(target.closest<HTMLElement>('[data-task-line]')?.dataset.taskLine);
+    const view = editorApi?.view;
+    if (!view || viewingPhoneLive() || !Number.isInteger(number) || number < 1 || number > view.state.doc.lines) return;
+    const line = view.state.doc.line(number);
+    const match = /^(?:\s*>\s*)*\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]/.exec(line.text);
+    if (!match) return;
+    const from = line.from + match[0].length - 2;
+    view.dispatch({changes: {from, to: from + 1, insert: match[1] === ' ' ? 'x' : ' '}, userEvent: 'input'});
+    void flushSave();
   }
 
   let workspace: HTMLElement | undefined;
@@ -879,51 +912,133 @@ export function App() {
     }
   }
 
-  async function sendCopilot() {
-    const q = copilotInput().trim();
+  createEffect(() => {
+    currentPath(); canvasView(); viewingPhoneLive();
+    setCopilotContext(n => n + 1);
+    setCopilotReview(undefined);
+    setCopilotNotice("");
+  });
+
+  function copilotRange(): CopilotRange | undefined {
+    const state = editorApi?.view.state;
+    if (!state || state.readOnly || !currentPath() || viewingPhoneLive() || canvasView() !== "note" ||
+        mode() !== "edit" || state.selection.ranges.length !== 1) return;
+    const { from, to } = state.selection.main;
+    // Remember document identity without retaining entire notes in the transcript.
+    const revision = copilotRevisions.get(state.doc) ?? ++nextRevision;
+    copilotRevisions.set(state.doc, revision);
+    return { context: copilotContext(), revision, from, to, text: state.sliceDoc(from, to) };
+  }
+
+  function matchesRange(target: CopilotRange, now = copilotRange()) {
+    return now && now.context === target.context && now.revision === target.revision &&
+      now.from === target.from && now.to === target.to && now.text === target.text;
+  }
+
+  function askSelection(prompt: string) {
+    setCopilotOpen(true);
+    setSelectionOnly(true);
+    if (copilotBusy()) return setCopilotNotice("Wait for the current reply, then try again.");
+    if (!prompt.trim()) {
+      requestAnimationFrame(() => copilotInputRef?.focus());
+      return;
+    }
+    void sendCopilot(prompt, true);
+  }
+
+  async function sendCopilot(prompt = copilotInput(), only = selectionOnly()) {
+    const q = prompt.trim();
     if (!q || copilotBusy()) return;
-    const nextMsgs: CopilotMsg[] = [...copilotMsgs(), { role: "user", content: q }];
-    setCopilotMsgs(nextMsgs);
-    setCopilotInput("");
+    const selection = only ? copilotRange() : undefined;
+    if (only && !selection?.text.trim()) return setCopilotNotice("Select text in Edit mode first.");
+    const context = copilotContext();
+    const path = viewingPhoneLive() || canvasView() !== "note" ? null : currentPath();
+    const doc = editorApi?.view.state.doc;
+    const next: CopilotMsg[] = [...copilotMsgs(), { role: "user", content: q, context, selection }];
+    setCopilotMsgs(next);
+    if (prompt === copilotInput()) setCopilotInput("");
+    setCopilotNotice("");
+    setCopilotReview(undefined);
     setCopilotBusy(true);
     try {
-      const res = await fetch("/api/copilot/chat", {
-        method: "POST",
+      if (!only) await flushSave();
+      if (context !== copilotContext()) throw new Error("Note changed before sending.");
+      const res = await fetch(only ? "/api/copilot/selection" : "/api/copilot/chat", {
+        method: "POST", redirect: "error",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          messages: nextMsgs.map((m) => ({ role: m.role, content: m.content })),
-          current_path: viewingPhoneLive() ? null : currentPath(),
+        body: JSON.stringify(only ? { prompt: q, selection: selection!.text } : {
+          messages: next.filter(m => !m.selection && !m.error && m.context === context)
+            .map(({ role, content }) => ({ role, content })), current_path: path,
         }),
       });
+      if (only && [404, 405, 501].includes(res.status)) throw new Error("Update the daemon for read-only selection prompts.");
       const data = await res.json();
-      setCopilotMsgs([
-        ...nextMsgs,
-        { role: "assistant", content: data.reply || "Done.", tools: data.tool_calls || [] },
-      ]);
-      if (data.created_path) {
+      if (!res.ok) throw new Error(data.error || data.reply || `Request failed (${res.status})`);
+      if (only && (data.readonly !== true || data.updated_path || data.created_path || data.tool_calls?.length || !data.reply?.trim()))
+        throw new Error("Read-only reply unavailable. Update the daemon.");
+      setCopilotMsgs([...next, { role: "assistant", content: data.reply || "Done.", context, selection, tools: data.tool_calls }]);
+      if (only) {
+        if (!matchesRange(selection!)) setCopilotNotice("Selection changed. Copy the reply or ask again.");
+        return;
+      }
+      if (data.updated_path) setCopilotUndo({ path: data.updated_path, token: data.undo_token });
+      if (data.updated_path || data.created_path) {
         await fetchNotes();
-        await openNote(data.created_path);
-      } else if (data.updated_path) {
-        setCanUndoCopilot(true);
-        await fetchNotes();
-        await openNote(data.updated_path);
+        if (context === copilotContext() && doc === editorApi?.view.state.doc) {
+          await openNote(data.created_path || data.updated_path, !!data.created_path);
+        } else setCopilotNotice("Copilot changed a note on disk. Your current editor was left untouched.");
       }
     } catch (e) {
-      setCopilotMsgs([...nextMsgs, { role: "assistant", content: `Error: ${e}` }]);
+      setCopilotMsgs([...next, { role: "assistant", content: String(e), context, selection, error: true }]);
     } finally {
       setCopilotBusy(false);
     }
   }
 
   async function undoCopilotEdit() {
-    const res = await fetch("/api/copilot/undo", { method: "POST", body: "{}" });
-    if (res.ok) {
+    const edit = copilotUndo();
+    if (!edit || copilotBusy() || edit.path !== currentPath()) return;
+    const context = copilotContext();
+    const doc = editorApi?.view.state.doc;
+    setCopilotBusy(true);
+    try {
+      await flushSave();
+      if (context !== copilotContext() || doc !== editorApi?.view.state.doc) return;
+      const res = await fetch("/api/copilot/undo", { method: "POST", body: JSON.stringify({ token: edit.token }) });
       const d = await res.json();
-      if (d.ok && d.rel_path) {
-        setCanUndoCopilot(false);
-        await openNote(d.rel_path);
-      }
+      if (!res.ok || !d.ok) throw new Error(d.error || "Undo failed.");
+      setCopilotUndo(undefined);
+      if (context === copilotContext() && doc === editorApi?.view.state.doc && edit.path === d.rel_path)
+        await openNote(edit.path, false);
+    } catch (e) { setCopilotNotice(String(e)); }
+    finally { setCopilotBusy(false); }
+  }
+
+  async function copyCopilot(text: string) {
+    try { await navigator.clipboard.writeText(text); setCopilotNotice("Copied Markdown."); }
+    catch { setCopilotNotice("Clipboard unavailable. Select the reply and copy manually."); }
+  }
+
+  function applyCopilot(message: CopilotMsg, action: "insert" | "review" | "confirm") {
+    const range = copilotRange();
+    const review = copilotReview();
+    setCopilotReview(undefined);
+    if (!range || !editorApi) return setCopilotNotice("Open the note in Edit mode first.");
+    if (message.context !== range.context || (message.selection && !matchesRange(message.selection, range)) ||
+        (action === "confirm" && (review?.message !== message || !matchesRange(review.target, range))))
+      return setCopilotNotice("Note or selection changed. Copy the reply or ask again.");
+    if (action === "review") {
+      if (!range.text) return setCopilotNotice("Select the text to replace first.");
+      setCopilotNotice("");
+      setCopilotReview({ target: range, message });
+      return;
     }
+    const insert = message.content.replace(/\r\n?/g, "\n");
+    const from = action === "insert" ? range.to : range.from;
+    editorApi.view.dispatch({ changes: { from, to: range.to, insert }, selection: { anchor: from + insert.length },
+      annotations: isolateHistory.of("full"), userEvent: "input.copilot", scrollIntoView: true });
+    editorApi.focus();
+    setCopilotNotice("Applied. Use the editor’s Undo to revert.");
   }
 
   function insertSnippet(snippet: string) {
@@ -932,6 +1047,7 @@ export function App() {
   }
 
   function toggleCopilot() {
+    if (focusMode()) { toggleFocus(); setCopilotOpen(false); }
     const next = !copilotOpen();
     setCopilotOpen(next);
     if (next) requestAnimationFrame(() => copilotInputRef?.focus());
@@ -1036,13 +1152,14 @@ export function App() {
       }
     };
     win.__SCRIBE_TOGGLE_MODE__ = toggleMode;
-    win.__SCRIBE_TOGGLE_SIDEBAR__ = () => {
+    const toggleSidebar = () => {
       if (document.documentElement.dataset.nativeShell === "true") {
         postToNativeShell({ command: "toggle_sidebar" });
       } else {
         setSidebarOpen((v) => !v);
       }
     };
+    win.__SCRIBE_TOGGLE_SIDEBAR__ = toggleSidebar;
     win.__SCRIBE_TOGGLE_COPILOT__ = toggleCopilot;
     win.__SCRIBE_OPEN_SEARCH__ = openSearchOverlay;
     win.__SCRIBE_FOCUS_SEARCH__ = openSearchOverlay;
@@ -1051,7 +1168,26 @@ export function App() {
       fetchNotes(q);
     };
 
+    const closeOptions = (e: Event) => {
+      if (options?.open && !options.contains(e.target as Node)) options.open = false;
+    };
+    document.addEventListener('pointerdown', closeOptions, true);
+    onCleanup(() => document.removeEventListener('pointerdown', closeOptions, true));
+    const focusShortcut = (e: KeyboardEvent) => {
+      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd' && canvasView() === 'note') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) toggleFocus();
+      }
+    };
+    window.addEventListener('keydown', focusShortcut, true);
+    onCleanup(() => window.removeEventListener('keydown', focusShortcut, true));
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.key === 'Escape' && options?.open) { options.open = false; return; }
+      if (e.key === 'Escape' && focusMode() && !searchOpen()) {
+        e.preventDefault(); toggleFocus(); return;
+      }
       if (e.key === "Escape" && searchOpen()) {
         e.preventDefault();
         setSearchOpen(false);
@@ -1073,7 +1209,8 @@ export function App() {
         toggleMode();
       } else if (mod && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
+        if (focusMode()) toggleFocus();
+        else toggleSidebar();
       } else if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         toggleCopilot();
@@ -1307,7 +1444,8 @@ export function App() {
 
   return (
     <div
-      class="scribe-shell"
+      class="scribe-shell" classList={{writing: focusMode(), quiet: quiet()}}
+      onPointerMove={() => { if (quiet()) setQuiet(false); }}
       onClick={() => {
         setCtxMenu(null);
         setFolderMenuOpen(false);
@@ -1326,7 +1464,7 @@ export function App() {
           e.currentTarget.value = "";
         }}
       />
-      <Show when={sidebarOpen()}>
+      <Show when={sidebarOpen() && !focusMode()}>
       <aside
         class={"note-rail" + (dragOverRail() ? " drag-over" : "")}
         onDragOver={(e) => {
@@ -1479,6 +1617,7 @@ export function App() {
                 </svg>
               </button>
             </Show>
+            <Show when={canvasView() === 'note' && currentPath()} fallback={
             <span class="note-path">
               {canvasView() === "new-note"
                 ? "New Note"
@@ -1487,7 +1626,13 @@ export function App() {
                   : canvasView() === "phone-live"
                     ? "Phone Live"
                     : selectedFile()?.rel_path || currentPath() || "No file selected"}
-            </span>
+            </span>}>
+              <nav class="note-crumb" title={currentPath() || ''}>
+                <button onClick={() => { openSearchOverlay(); setSearchQuery(currentPath()?.split('/').slice(0,-1).join('/') || ''); }}>
+                  {currentPath()?.split('/').at(-2) || 'Notes'}
+                </button><span>/</span><strong>{title()}</strong>
+              </nav>
+            </Show>
           </div>
           <div class="mode-tabs">
             <Show when={canvasView() === "note" || canvasView() === "phone-live"}>
@@ -1496,23 +1641,24 @@ export function App() {
                 onClick={toggleCopilot}
                 title="Toggle Scribe Copilot (⌘K)"
               >
-                Copilot
-                <kbd class="kbd-hint">⌘K</kbd>
+                <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9 3Q9 11 1 11Q9 11 9 19Q9 11 17 11Q9 11 9 3ZM16 1V7M13 4H19"/></svg>
+                <span>Copilot</span>
               </button>
-              <button
-                class={"mode-btn" + (mode() === "edit" ? " active" : "")}
-                onClick={toggleMode}
-                title="Toggle rendered preview and editable Markdown (⌘/)"
-              >
-                {mode() === "preview" ? "Edit" : "Preview"}
-                <kbd class="kbd-hint">⌘/</kbd>
+              <button class="mode-btn" onClick={toggleMode} title={mode() === 'preview' ? 'Edit (⌘/)' : 'Preview (⌘/)'} aria-label={mode() === 'preview' ? 'Edit' : 'Preview'}>
+                <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+                  <path d={mode() === 'preview' ? 'M3 17l1-4L15 2l3 3L7 16zM12 5l3 3' : 'M1 10Q10 -3 19 10Q10 23 1 10ZM13 10a3 3 0 1 1-6 0a3 3 0 1 1 6 0'}/>
+                </svg>
               </button>
-              <Show when={canvasView() === "note" ? currentPath() : null}>
-                {(p) => (
-                  <button class="icon-btn danger" onClick={() => deleteNoteByPath(p())} title="Delete Note">
-                    Delete
-                  </button>
-                )}
+              <Show when={canvasView() === 'note' && currentPath()}>
+                <details class="note-options" ref={options}>
+                  <summary title="Note options" aria-label="Note options">···</summary>
+                  <div onClick={() => { if (options) options.open = false; }}>
+                    <button onClick={() => { toggleRaw(); if (mode() === 'preview') toggleMode(); }}>{raw() ? 'Live preview' : 'Raw Markdown'}</button>
+                    <button onClick={toggleFocus}>{focusMode() ? 'Exit focus' : 'Focus mode'} <kbd>⌘⇧D</kbd></button>
+                    <button onClick={() => setStats(!stats())}>{stats() ? 'Hide' : 'Show'} statistics</button>
+                    <button class="danger" onClick={() => deleteNoteByPath(currentPath()!)}>Delete note…</button>
+                  </div>
+                </details>
               </Show>
             </Show>
             <Show when={canvasView() === "file" && selectedFile()}>
@@ -1560,6 +1706,7 @@ export function App() {
                 />
                 <button type="submit" class="orb-primary-btn">Create</button>
               </form>
+              <Show when={extractedText()}><blockquote style="white-space:pre-wrap;max-height:30vh;overflow:auto">{extractedText()}</blockquote></Show>
             </div>
           </section>
         </Show>
@@ -1709,15 +1856,10 @@ export function App() {
                 </div>
               </Show>
 
-              <Show when={mode() === "edit" && currentPath()}>
-                <div class="md-toolbar">
-                  <button class="icon-btn" onClick={() => insertSnippet("# ")}>H1</button>
-                  <button class="icon-btn" onClick={() => insertSnippet("## ")}>H2</button>
-                  <button class="icon-btn" onClick={() => insertSnippet("**bold**")}>B</button>
-                  <button class="icon-btn" onClick={() => insertSnippet("`code`")}>Code</button>
-                  <button class="icon-btn" onClick={() => insertSnippet("$$\nE = mc^2\n$$\n")}>Math</button>
-                  <button class="icon-btn" onClick={() => insertSnippet("```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n")}>Mermaid</button>
-                </div>
+              <Show when={mode() === 'edit' && !!currentPath() && editor()}>
+                {api => <EditorTools view={api().view} onExtract={extractSelection}
+                  onAI={prompt => { if (focusMode()) toggleFocus(); askSelection(prompt); }}
+                  onRecord={() => openNewRecordingStudio()} />}
               </Show>
 
               <section ref={workspace} class={`workspace mode-${mode()}`}>
@@ -1726,15 +1868,17 @@ export function App() {
                   placeholder="Write in Markdown & LaTeX ($E = mc^2$)..."
                   onReady={(api) => {
                     editorApi = api;
+                    setEditor(api);
                   }}
-                  onChange={scheduleSave}
+                  onChange={() => { if (focusMode()) setQuiet(true); scheduleSave(); }}
                   onBlur={() => void flushSave()}
                   onDispose={() => {
                     void flushSave();
+                    setEditor(undefined);
                     editorApi = undefined;
                   }}
                 />
-                <article class="preview" innerHTML={previewHtml()} />
+                <article class="preview" onClick={previewClick} innerHTML={previewHtml()} />
               </section>
             </>
           }
@@ -1792,9 +1936,12 @@ export function App() {
           )}
         </Show>
         </Show>
+        <Show when={canvasView() === 'note' && (stats() || focusMode())}>
+          <div class="writing-stats">{wordCount()} words · {Math.ceil(wordCount()/220)} min read</div>
+        </Show>
       </main>
 
-      <Show when={copilotOpen()}>
+      <Show when={copilotOpen() && !focusMode()}>
         <div
           class={"copilot-resize-handle" + (copilotResizing() ? " dragging" : "")}
           onMouseDown={(e) => {
@@ -1813,31 +1960,51 @@ export function App() {
             window.addEventListener("mouseup", onUp);
           }}
         />
-        <aside class="copilot-pane" style={`width: ${copilotWidth()}px;`}>
+        <aside class="copilot-pane editorial" aria-label="Scribe Copilot" style={`width: ${copilotWidth()}px;`}>
           <div class="copilot-header">
-            <span>Scribe Copilot · builtin/assistant</span>
-            <div style="display:flex;gap:4px;">
-              <Show when={canUndoCopilot()}>
-                <button class="icon-btn" onClick={undoCopilotEdit} title="Undo last Copilot edit">↶ Undo</button>
+            <span>Scribe Copilot</span>
+            <div>
+              <Show when={copilotUndo()?.path === currentPath() && !viewingPhoneLive()}>
+                <button disabled={copilotBusy()} onClick={undoCopilotEdit} title="Undo last tool edit">Undo tool edit</button>
               </Show>
-              <button class="icon-btn" onClick={() => setCopilotOpen(false)}>✕</button>
+              <button aria-label="Close Copilot" onClick={() => { setCopilotReview(undefined); setCopilotOpen(false); }}>✕</button>
             </div>
           </div>
           <div class="copilot-messages" ref={copilotMessagesRef}>
             <Show when={copilotMsgs().length === 0}>
-              <div class="vp-empty">
-                Ask about this note, your live phone class, Hindsight memory, or ask to edit / create notes with Mermaid diagrams.
+              <div class="cp-intro">
+                <h3>What are you working on?</h3>
+                Ask about a note, your live class or Hindsight. For a second opinion on a passage, select text in Edit mode.
+                <div class="cp-actions">
+                  <button onClick={() => askSelection("Explain this passage.")}>Explain selection</button>
+                  <button onClick={() => askSelection("Rewrite more concisely.")}>Make concise</button>
+                </div>
               </div>
             </Show>
             <For each={copilotMsgs()}>
               {(m) => (
                 <div class={`copilot-msg ${m.role}`}>
-                  <Show when={m.tools && m.tools.length > 0}>
-                    <div class="copilot-tools">
-                      <For each={m.tools}>{(t) => <span class="copilot-tool-chip">{t}</span>}</For>
+                  <Show when={m.selection && m.role === "user"}>
+                    <details><summary>Selection only · read-only</summary><pre>{m.selection?.text}</pre></details>
+                  </Show>
+                  <Show when={m.tools?.length}>
+                    <details>
+                      <summary>Tool calls · {m.tools?.length}</summary>
+                      <ol><For each={m.tools}>{t => <li>{copilotToolLabels[t] || "Tool request"}<code>{t}</code></li>}</For></ol>
+                    </details>
+                  </Show>
+                  <Show when={!m.selection && !m.error && m.role === "assistant"} fallback={<div class="copilot-msg-body cp-plain">{m.content}</div>}>
+                    <div class="copilot-msg-body" innerHTML={renderMarkdownWithKatex(m.content)} />
+                  </Show>
+                  <Show when={m.role === "assistant" && !m.error}>
+                    <div class="cp-actions">
+                      <button onClick={() => copyCopilot(m.content)}>Copy</button>
+                      <Show when={m.context === copilotContext()} fallback={<small>Earlier note</small>}>
+                        <button disabled={copilotBusy()} title="Insert at cursor or after selection" onClick={() => applyCopilot(m, "insert")}>Insert</button>
+                        <button disabled={copilotBusy()} onClick={() => applyCopilot(m, "review")}>Replace selection…</button>
+                      </Show>
                     </div>
                   </Show>
-                  <div class="copilot-msg-body" innerHTML={renderMarkdownWithKatex(m.content)} />
                 </div>
               )}
             </For>
@@ -1848,16 +2015,30 @@ export function App() {
               </div>
             </Show>
           </div>
+          <Show when={copilotReview()}>{review => (
+            <section class="cp-review" aria-label="Review replacement">
+              − Selected text<pre class="before">{review().target.text}</pre>
+              + Replacement<pre class="after">{review().message.content}</pre>
+              <button onClick={() => setCopilotReview(undefined)}>Cancel</button>
+              <button disabled={copilotBusy()} onClick={() => applyCopilot(review().message, "confirm")}>Confirm replacement</button>
+            </section>
+          )}</Show>
+          <Show when={copilotNotice()}><div role="status" class="cp-status">{copilotNotice()}</div></Show>
+          <div class="cp-scope">
+            <button aria-pressed={!selectionOnly()} onClick={() => setSelectionOnly(false)}>Chat · can edit</button>
+            <button aria-pressed={selectionOnly()} onClick={() => setSelectionOnly(true)}>Selection · read-only</button>
+          </div>
           <div class="copilot-input-row">
             <input
               ref={copilotInputRef}
               type="text"
-              placeholder="Ask or edit this note..."
+              aria-label="Copilot prompt"
+              placeholder={selectionOnly() ? "Ask about selected text…" : "Ask or edit this note…"}
               value={copilotInput()}
               onInput={(e) => setCopilotInput(e.currentTarget.value)}
-              onKeyDown={(e) => e.key === "Enter" && sendCopilot()}
+              onKeyDown={(e) => e.key === "Enter" && !e.isComposing && sendCopilot()}
             />
-            <button class="orb-send-btn" disabled={copilotBusy()} onClick={sendCopilot}>
+            <button class="orb-send-btn" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
               {copilotBusy() ? "…" : "Send"}
             </button>
           </div>

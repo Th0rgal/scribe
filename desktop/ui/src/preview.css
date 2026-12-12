@@ -1,0 +1,74 @@
+/* Block spacing comes from source lines, not browser paragraph margins. */
+:is(.preview, .copilot-msg-body) {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+:is(.preview, .copilot-msg-body) :is(ul, ol, blockquote, pre, .mermaid-wrap, .md-img, .katex-display, h4, h5, h6) {
+  margin-block: 0;
+}
+:is(.preview, .copilot-msg-body) :is(ul, ol) { padding-inline-start: 1.65em; }
+:is(.preview, .copilot-msg-body) .md-li::marker { color: var(--fg-muted); }
+:is(.preview, .copilot-msg-body) .md-task { list-style: none; }
+:is(.preview, .copilot-msg-body) .md-task input {
+  width: .9em;
+  height: .9em;
+  margin: 0 .4em 0 -1.55em;
+  font-size: inherit;
+  vertical-align: -.04em;
+  accent-color: var(--green);
+}
+.preview [data-task-line] { cursor: pointer; }
+:is(.preview, .copilot-msg-body) .md-done { color: var(--fg-muted); text-decoration: line-through; }
+:is(.preview, .copilot-msg-body) blockquote {
+  border-inline-start: 2px solid var(--fg-subtle);
+  padding-inline-start: 1em;
+  color: var(--fg-stone);
+}
+:is(.preview, .copilot-msg-body) hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: .5lh 0;
+}
+:is(.preview, .copilot-msg-body) .md-wiki {
+  appearance: none;
+  font: inherit;
+  background: none;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  text-decoration-style: dotted;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+:is(.preview, .copilot-msg-body) :is(a, .md-wiki) {
+  color: var(--blue);
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .18em;
+}
+:is(.preview, .copilot-msg-body) :is(a, .md-wiki):hover { color: var(--fg-strong); }
+:is(.preview, .copilot-msg-body) mark {
+  background: color-mix(in srgb, var(--amber) 24%, transparent);
+  color: inherit;
+  border-radius: .15em;
+}
+:is(.preview, .copilot-msg-body) :is(.md-table, .katex-display-wrap) {
+  display: block;
+  overflow-x: auto;
+}
+:is(.preview, .copilot-msg-body) .md-table table {
+  border-collapse: collapse;
+  font-size: .94em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: normal;
+  min-width: 100%;
+}
+.md-table :is(th, td) { padding: .3em .75em; border-bottom: 1px solid var(--border); }
+.md-table th { color: var(--fg-strong); background: var(--surface-hover); }
+.md-table .md-left { text-align: left; }
+.md-table .md-center { text-align: center; }
+.md-table .md-right { text-align: right; }
+.copilot-msg-body .md-img { display: block; max-width: 100%; border-radius: 6px; }
+.copilot-msg-body pre { padding: .75em; overflow-x: auto; background: var(--surface-card); border-radius: 6px; }
+.copilot-msg-body code { font: .93em "Lilex", ui-monospace, monospace; background: var(--surface-hover); }
+:is(.preview, .copilot-msg-body) pre code { padding: 0; background: none; }

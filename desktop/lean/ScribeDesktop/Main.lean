@@ -344,6 +344,7 @@ structure LiveApp where
   webGen : Nat := 0
   takenAtFrame : Nat := 0
   retiring : Array (UInt32 × Nat) := #[]
+  focusSidebar : Option Bool := none
   webCursorShape : UInt32 := 1
   webImeCaret : Option Rect := none
   webImeSession : Nat := 0
@@ -804,7 +805,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
         | some it => (executePaletteChoice aNext it, some vp)
         | none => (aNext, some vp)
       -- 4. Global native chrome shortcuts (`Cmd+B` toggle sidebar, `Cmd+T` toggle Dark/Light theme, `F2` inline rename)
-      else if primary && !shift && lower == 0x62 then
+      else if primary && !shift && lower == 0x62 && !st.webFocused then
         (refreshCaches { a0 with ui := reduce st .toggleSidebar }, some vp)
       else if primary && !shift && lower == 0x74 then
         (syncThemeToWeb (refreshCaches { a0 with ui := reduce st .toggleTheme }), some vp)
@@ -846,6 +847,12 @@ private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
         let caretOpt := if foc != 0 then some ⟨cx, cy, cw, ch⟩ else none
         ({ a0 with webImeCaret := caretOpt, webImeSession := sess.toNat }, false)
       | .error _ => (a0, false)
+    else if cmd == "writing_focus" then
+      let enter := (extractJsonBoolField j "enabled").getD false
+      let visible := a0.ui.shellLayout.sidebarVisible
+      let saved := a0.focusSidebar.getD visible
+      let ui := if visible == (!enter && saved) then a0.ui else reduce a0.ui .toggleSidebar
+      (refreshCaches { a0 with ui, focusSidebar := if enter then some saved else none }, true)
     else if cmd == "toggle_sidebar" then
       (refreshCaches { a0 with ui := reduce a0.ui .toggleSidebar }, true)
     else if cmd == "scribe_state" then

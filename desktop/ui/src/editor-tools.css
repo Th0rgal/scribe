@@ -1,0 +1,87 @@
+.et-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  pointer-events: none;
+  font-size: 13px;
+  color: var(--fg);
+  user-select: none;
+}
+.et-layer button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  border-radius: 6px;
+  cursor: pointer;
+  gap: 4px;
+  padding: 0 6px;
+  height: 29px;
+}
+.et-layer svg { flex: none; }
+.et-layer button:hover, .et-layer button[aria-selected="true"] {
+  color: var(--fg-strong);
+  background: var(--surface-hover);
+}
+.et-layer button:focus-visible { outline: 1px solid var(--blue); outline-offset: -1px; }
+.et-layer button[aria-pressed="true"] {
+  color: var(--blue);
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+}
+.et-layer .et-plus {
+  position: absolute;
+  pointer-events: auto;
+  transform: translateY(-50%);
+  padding: 0;
+  height: 23px;
+  color: var(--fg-subtle);
+}
+.et-popup {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: auto;
+  background: var(--surface-card);
+  border: 1px solid var(--border-specular);
+  border-radius: 10px;
+  box-shadow: 0 2px 5px #0001, 0 8px 26px #0002;
+  padding: 4px;
+  display: flex;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.et-selection {
+  align-items: center;
+  width: max-content;
+  flex-wrap: wrap;
+  gap: 1px;
+  color: var(--fg-stone);
+}
+.et-selection i { background: var(--border-specular); height: 16px; width: 1px; margin: 0 3px; }
+.et-selection [data-action="structure"] svg + svg { width: 12px; }
+.et-selection [data-action="ai"] { font-size: 12px; font-weight: 500; }
+.et-menu { width: 232px; flex-direction: column; }
+.et-menu [role="listbox"] { max-height: 284px; overflow-y: auto; overscroll-behavior: contain; }
+.et-menu button { width: 100%; justify-content: flex-start; padding-inline: 8px; gap: 10px; height: 32px; }
+.et-menu svg, .et-caption { color: var(--fg-muted); }
+.et-menu svg:last-child:not(:first-child) { margin-left: auto; width: 14px; }
+.et-caption { padding: 6px 9px; font-size: 12px; }
+.et-menu input {
+  border: none;
+  outline: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  padding: 8px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+.et-menu kbd { margin-left: auto; font: inherit; font-size: 11px; color: var(--fg-muted); }
+.et-menu input::placeholder { color: var(--fg-muted); }
+@container (width < 340px) {
+  .et-selection button { padding-inline: 4px; }
+  .et-selection i { display: none; }
+}

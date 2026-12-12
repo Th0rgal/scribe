@@ -17,6 +17,8 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { tags as t } from "@lezer/highlight";
+import { liveMode, livePreview } from "./LivePreview";
+import { formatKeys } from "./format";
 
 // Shortcuts the app (or the native Scribe shell) owns globally: toggle mode,
 // import picker. CodeMirror's defaults would otherwise swallow them.
@@ -39,7 +41,7 @@ const editorTheme = EditorView.theme({
     overflow: "auto",
   },
   ".cm-content": {
-    padding: "calc(var(--note-top) - var(--tools-height)) var(--note-inset) 40vh",
+    padding: "var(--note-top) var(--note-inset) 40vh",
     caretColor: "var(--fg-strong)",
     width: "100%",
     minWidth: "0",
@@ -139,6 +141,7 @@ export interface MarkdownEditorApi {
    * cursor at top); a reload of the same note is applied as a minimal edit
    * so the cursor and undo history survive. */
   load(doc: string, sameNote?: boolean): void;
+  readonly view: EditorView;
   readonly scroller: HTMLElement;
   getDoc(): string;
   /** Insert at the selection as a normal undoable edit. */
@@ -180,6 +183,8 @@ export function editorExtensions(props: Pick<MarkdownEditorProps, "placeholder" 
     highlightSelectionMatches(),
     search({ top: true }),
     markdown({ base: markdownLanguage }),
+    liveMode.of(livePreview),
+    formatKeys,
     syntaxHighlighting(markdownHighlight),
     EditorView.lineWrapping,
     editorTheme,
@@ -223,8 +228,11 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
           v.dispatch({ changes: { from: start, to: endCur, insert: doc.slice(start, endDoc) }, annotations: externalLoad.of(true) });
           return;
         }
+        const mode = liveMode.get(v.state) ?? livePreview;
         v.setState(EditorState.create({ doc, extensions }));
+        if (mode !== livePreview) v.dispatch({ effects: liveMode.reconfigure(mode) });
       },
+      view: v,
       scroller: v.scrollDOM,
       getDoc: () => v.state.doc.toString(),
       insert(snippet) {

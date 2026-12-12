@@ -1,6 +1,7 @@
 """Keep the packaged editor and shell together when another build owns locald."""
 
 import http.client
+import json
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +42,34 @@ class PackagedUI(SimpleHTTPRequestHandler):
         else:
             super().do_GET()
 
+    def do_POST(self):
+        if self.path != '/api/copilot/selection':
+            return self.api()
+        # A legacy daemon cannot provide a guaranteed tool-free response.
+        # Use the packaged, stateless completion here; never open a NoteStore.
+        origin = f'http://127.0.0.1:{self.server.server_port}'
+        if (self.headers.get('Origin') != origin or self.headers.get_content_type() != 'application/json'
+                or 'Transfer-Encoding' in self.headers):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get('Content-Length', 0))
+            if not 0 < size <= 2**20:
+                return self.send_error(413)
+            data = json.loads(self.rfile.read(size))
+            from scribe_daemon.copilot import run_copilot_selection
+            result = run_copilot_selection(data.get('prompt'), data.get('selection'))
+            status = 200
+        except ValueError as exc:
+            result, status = {'error': str(exc)}, 400
+        except Exception:
+            result, status = {'error': 'Could not get a text-only reply.'}, 502
+        body = json.dumps(result).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def api(self):
         if not self.path.startswith('/api/') or 'Transfer-Encoding' in self.headers:
             self.send_error(400)
@@ -69,12 +98,13 @@ class PackagedUI(SimpleHTTPRequestHandler):
         finally:
             conn.close()
 
-    do_POST = do_DELETE = api
+    do_DELETE = api
 
 
 if current_ui():
     os.execv(shell[0], shell)
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 with ThreadingHTTPServer(('127.0.0.1', 0), PackagedUI) as server:
     os.environ['SCRIBE_UI_URL'] = f'http://127.0.0.1:{server.server_port}/'
     threading.Thread(target=server.serve_forever, daemon=True).start()

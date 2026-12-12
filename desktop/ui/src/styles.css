@@ -306,7 +306,6 @@ html, body, #root {
 .canvas {
   --note-inset: max(clamp(20px, 6%, 56px), calc(50% - 368px));
   --note-top: clamp(56px, 7vh, 80px);
-  --tools-height: 40px;
   --note-font: "Michelangelus", "Source Serif 4", Georgia, serif;
   --note-size: 18px;
   --note-leading: 30px;
@@ -758,16 +757,6 @@ html, body, #root {
 }
 .copilot-input-row input:focus { border-color: var(--blue); }
 
-.md-toolbar {
-  display: flex;
-  flex: 0 0 var(--tools-height);
-  align-items: center;
-  overflow-x: auto;
-  gap: 5px;
-  padding: 0 var(--note-inset);
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-card);
-}
 
 /* Orb-style Collapsible Folder Tree with Connector Lines */
 .note-rail.drag-over {

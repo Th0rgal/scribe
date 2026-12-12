@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .copilot import run_copilot_chat, undo_last_copilot_edit
+from .copilot import run_copilot_chat, run_copilot_selection, undo_last_copilot_edit
 from .hindsight_sync import HindsightNoteSyncer, resolve_hindsight_token
 from .recorder import DesktopRecorder
 from .store import NoteStore
@@ -281,6 +281,17 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     self._send_json({"synced": False, "error": str(exc)}, 502)
                 return
 
+            # A separate endpoint ensures older daemons reject this request instead
+            # of ignoring a new flag on the tool-enabled chat endpoint.
+            if parsed.path == "/api/copilot/selection":
+                try:
+                    self._send_json(run_copilot_selection(body.get("prompt"), body.get("selection")))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                except Exception:
+                    self._send_json({"error": "Could not get a text-only reply."}, 502)
+                return
+
             if parsed.path == "/api/copilot/chat":
                 try:
                     res = run_copilot_chat(
@@ -295,7 +306,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 return
 
             if parsed.path == "/api/copilot/undo":
-                self._send_json(undo_last_copilot_edit(store))
+                self._send_json(undo_last_copilot_edit(store, body.get("token")))
                 return
 
             if parsed.path == "/api/phone/control":
