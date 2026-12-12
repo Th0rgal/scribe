@@ -59,24 +59,24 @@ function stripFrontmatter(md: string): string {
   return md.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/, "");
 }
 
-function renderMarkdownWithKatex(md: string): string {
+function renderMarkdownWithKatex(md: string, keepBlankLines = false): string {
   const clean = stripFrontmatter(md);
   const spans = extractMathSpans(clean);
   let out = "";
   let cursor = 0;
   for (const sp of spans) {
-    out += formatPlainMarkdown(clean.slice(cursor, sp.rawStart));
+    out += formatPlainMarkdown(clean.slice(cursor, sp.rawStart), keepBlankLines);
     const rendered = renderKatexSafe(sp.tex, sp.display);
     out += sp.display
       ? `<div class="katex-display-wrap">${rendered.html}</div>`
       : `<span class="katex-inline-wrap">${rendered.html}</span>`;
     cursor = sp.rawEnd;
   }
-  out += formatPlainMarkdown(clean.slice(cursor));
+  out += formatPlainMarkdown(clean.slice(cursor), keepBlankLines);
   return out;
 }
 
-function formatPlainMarkdown(chunk: string): string {
+function formatPlainMarkdown(chunk: string, keepBlankLines: boolean): string {
   const blocks: string[] = [];
   const stash = (htmlBlock: string) => {
     const idx = blocks.length;
@@ -109,8 +109,8 @@ function formatPlainMarkdown(chunk: string): string {
   html = html.replace(/^- \[ \] (.+)$/gm, "<div class=\"md-li\">☐ $1</div>");
   html = html.replace(/^- (.+)$/gm, "<div class=\"md-li\">• $1</div>");
   html = html.replace(/\n\n+/g, "<br/><br/>").replace(/\n/g, "<br/>");
-  // Clean up redundant <br/> immediately after block elements
-  html = html.replace(/(<\/h[1-3]>|<\/div>)(<br\/>)+/g, "$1");
+  // A block already ends its line. Preserve a second break for an actual blank line.
+  html = html.replace(/(<\/h[1-3]>|<\/div>)<br\/>(<br\/>)?/g, keepBlankLines ? "$1$2" : "$1");
   html = html.replace(/\u0000BLOCK_(\d+)\u0000/g, (_, i) => blocks[Number(i)] || "");
   return html;
 }
@@ -344,7 +344,7 @@ export function App() {
   const previewHtml = createMemo(() => {
     if (viewingPhoneLive()) return renderMarkdownWithKatex(phoneMarkdown());
     if (mode() !== "preview") return "";
-    return renderMarkdownWithKatex(markdown());
+    return renderMarkdownWithKatex(markdown(), true);
   });
   const detectedSpeakers = createMemo(() => (currentIsVoice() ? detectSpeakers(markdown()) : []));
 
@@ -423,12 +423,24 @@ export function App() {
     }
   }
 
+  let workspace: HTMLElement | undefined;
   function toggleMode() {
     const next = mode() === "preview" ? "edit" : "preview";
+    const pane = workspace;
+    const editor = editorApi;
+    const from = next === "edit" ? pane : editor?.scroller;
+    const to = next === "edit" ? editor?.scroller : pane;
+    // The preview and CodeMirror scroll independently. Preserve reading progress
+    // even when a formula or a diagram makes their document heights differ.
+    const progress = from ? from.scrollTop / Math.max(1, from.scrollHeight - from.clientHeight) : 0;
+    if (next === "preview") void flushSave();
     setMode(next);
-    if (next === "edit") {
-      requestAnimationFrame(() => editorApi?.focus());
-    }
+    if (pane) pane.scrollTop = 0;
+    requestAnimationFrame(() => {
+      if (mode() !== next || pane !== workspace || editor !== editorApi) return;
+      if (next === "edit") editor?.focus();
+      if (to) to.scrollTop = progress * (to.scrollHeight - to.clientHeight);
+    });
   }
 
   function toggleFolder(relPath: string) {
@@ -1708,7 +1720,7 @@ export function App() {
                 </div>
               </Show>
 
-              <section class={`workspace mode-${mode()}`}>
+              <section ref={workspace} class={`workspace mode-${mode()}`}>
                 <MarkdownEditor
                   initialDoc={markdown()}
                   placeholder="Write in Markdown & LaTeX ($E = mc^2$)..."

@@ -30,18 +30,19 @@ const editorTheme = EditorView.theme({
     height: "100%",
     color: "var(--fg)",
     backgroundColor: "transparent",
-    fontSize: "14px",
+    fontSize: "var(--note-size)",
   },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": {
-    fontFamily: '"Lilex", "JetBrains Mono", ui-monospace, monospace',
-    lineHeight: "1.65",
+    fontFamily: "var(--note-font)",
+    lineHeight: "var(--note-leading)",
     overflow: "auto",
   },
   ".cm-content": {
-    padding: "24px 32px 40vh",
+    padding: "calc(var(--note-top) - var(--tools-height)) var(--note-inset) 40vh",
     caretColor: "var(--fg-strong)",
-    maxWidth: "920px",
+    width: "100%",
+    minWidth: "0",
   },
   ".cm-line": { padding: "0" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--fg-strong)", borderLeftWidth: "2px" },
@@ -84,17 +85,19 @@ const editorTheme = EditorView.theme({
 });
 
 const markdownHighlight = HighlightStyle.define([
-  { tag: t.heading1, fontWeight: "700", fontSize: "1.3em", color: "var(--fg-strong)" },
-  { tag: t.heading2, fontWeight: "700", fontSize: "1.15em", color: "var(--fg-strong)" },
-  { tag: [t.heading3, t.heading4, t.heading5, t.heading6], fontWeight: "700", color: "var(--fg-strong)" },
+  ...[t.heading1, t.heading2, t.heading3].map((tag, i) => ({
+    tag, fontWeight: "500", fontSize: ["1.9em", "1.45em", "1.2em"][i],
+    lineHeight: "1.25", letterSpacing: "-0.015em", color: "var(--fg-strong)",
+  })),
+  { tag: [t.heading4, t.heading5, t.heading6], fontWeight: "700", color: "var(--fg-strong)" },
   { tag: t.strong, fontWeight: "700", color: "var(--fg-strong)" },
   { tag: t.emphasis, fontStyle: "italic" },
   { tag: t.strikethrough, textDecoration: "line-through" },
   { tag: [t.link, t.url], color: "var(--blue)" },
-  { tag: t.monospace, color: "var(--green)" },
+  { tag: t.monospace, fontFamily: '"Lilex", ui-monospace, monospace', fontSize: "0.9em", color: "var(--green)" },
   { tag: t.quote, color: "var(--fg-muted)", fontStyle: "italic" },
   { tag: [t.processingInstruction, t.meta, t.contentSeparator, t.labelName], color: "var(--fg-subtle)" },
-  { tag: t.list, color: "var(--amber)" },
+  { tag: t.list, color: "var(--fg)" },
   { tag: [t.keyword, t.operator], color: "var(--blue)" },
   { tag: [t.string, t.special(t.string)], color: "var(--green)" },
   { tag: [t.comment], color: "var(--fg-subtle)", fontStyle: "italic" },
@@ -136,6 +139,7 @@ export interface MarkdownEditorApi {
    * cursor at top); a reload of the same note is applied as a minimal edit
    * so the cursor and undo history survive. */
   load(doc: string, sameNote?: boolean): void;
+  readonly scroller: HTMLElement;
   getDoc(): string;
   /** Insert at the selection as a normal undoable edit. */
   insert(snippet: string): void;
@@ -221,6 +225,7 @@ export function MarkdownEditor(props: MarkdownEditorProps) {
         }
         v.setState(EditorState.create({ doc, extensions }));
       },
+      scroller: v.scrollDOM,
       getDoc: () => v.state.doc.toString(),
       insert(snippet) {
         const range = v.state.selection.main;
