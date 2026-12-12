@@ -1162,13 +1162,11 @@ def main (args : List String) : IO UInt32 := do
     else if args.contains "--dark" then pure .dark
     else detectSystemThemeMode .dark
 
-  let gpuMode := match baseCfg.gpuMode with
-    | .auto => .present
-    | other => other
+  -- Keep auto: LeanUI tries instanced Vulkan + DMA-BUF, then CPU presentation.
+  -- Forcing .present here rasterizes the entire web image on the CPU.
   let rcfg : Runtime.RuntimeConfig := {
     baseCfg with
     title := "Scribe"
-    gpuMode := gpuMode
     fontPattern := canonicalFonts.sansFontconfig
   }
 
@@ -1207,6 +1205,10 @@ def main (args : List String) : IO UInt32 := do
   -- session can actually import (`zeroCopyFits`) rather than from the requested mode.
   let rt0 ← Runtime.initRuntimeOn rcfg wl placeholder
   let wantZeroCopy := zeroCopyFits wl.hasLinuxDmabuf rt0.vulkan
+  IO.eprintln s!"scribe: backend={repr rt0.vulkan.backend} zeroCopy={wantZeroCopy} fallback={rt0.vulkan.fallbackReason.getD "none"}"
+  -- Cache only the native primitives, not textures, descriptors or the glyph atlas.
+  -- Any native damage (including hover, resize, theme and overlays) rebuilds them.
+  let chrome ← IO.mkRef (none : Option (Scene × Nat × Nat × Nat × Nat × Nat))
 
   let wvTask ← IO.asTask (prio := .dedicated) do
     WebView.create stageDev0.toUInt32 (max 1 bh0).toUInt32 wl.scale120.toUInt32 wantZeroCopy
@@ -1249,9 +1251,21 @@ def main (args : List String) : IO UInt32 := do
         (fun rt => do
           let sc := max 1 rt.wayland.scale120
           let (bw, bh) := rt.wayland.deviceBufferSize
+          let sb := rt.app.ui.shellLayout.effectiveSidebarWidthDev sc
+          let stage : Rect := ⟨sb, 0, bw - sb, bh⟩
+          if !rt.forceFullRepaint && sb > 0 && rt.damage == some stage then
+            if let some img := rt.app.webImage then
+              if let some (base, w, h, scale, iw, ih) ← chrome.get then
+                if bw == w && bh == h && sc == scale && iw == img.width && ih == img.height then
+                  if let some (.image 0 src dst radius _) := base.back? then
+                    if dst.x == stage.x then
+                      let scene := base.pop.push (.image 0 src dst radius img.generation)
+                      return ((rt.atlas, 0, scene, rt.hitRegions, rt.focusableOrder), [])
           let spec := Ui.buildFrameSpec rt.app.ui rt.app.cachedRows rt.app.cachedPalette
                         rt.app.webImage bw bh sc rt.app.spinnerPhase
           let view ← composeAppShellScene (toTreeShaper fonts) rt.atlas bw bh sc spec
+          chrome.set (if spec.contextMenu.isSome || spec.palette.isOpen then none else
+            rt.app.webImage.map fun img => (view.2.2.1, bw, bh, sc, img.width, img.height))
           return (view, []))
         (pollFrame := fun rt => do
           let mut app := rt.app

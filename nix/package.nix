@@ -148,12 +148,13 @@ stdenv.mkDerivation {
       --prefix PATH : "${lib.makeBinPath [ curl python3 ]}" \
       --suffix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ vulkan-loader ]}:/run/opengl-driver/lib"
 
+    install -m 0644 nix/launch-ui.py "$out/share/scribe/launch-ui.py"
     cat > "$out/bin/scribe" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 export SCRIBE_UI_DIST="''${SCRIBE_UI_DIST:-@out@/share/scribe/ui}"
 export SCRIBE_PORT="''${SCRIBE_PORT:-47921}"
-export SCRIBE_UI_URL="''${SCRIBE_UI_URL:-http://127.0.0.1:''${SCRIBE_PORT}/}"
+# An explicit UI URL (development or remote UI) bypasses package matching.
 export SCRIBE_LOCALD_BIN="''${SCRIBE_LOCALD_BIN:-@locald@/bin/scribe-locald}"
 
 if [ "''${1:-}" = "--self-test" ]; then
@@ -182,6 +183,9 @@ if ! (exec 3<>"/dev/tcp/127.0.0.1/''${SCRIBE_PORT}") 2>/dev/null; then
   done
 else
   exec 3>&-
+  if [ -z "''${SCRIBE_UI_URL:-}" ]; then
+    exec "${python3}/bin/python3" -I "@out@/share/scribe/launch-ui.py" "@out@/bin/scribe-shell" "$@"
+  fi
 fi
 
 exec "@out@/bin/scribe-shell" "$@"
