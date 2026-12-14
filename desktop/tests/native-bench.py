@@ -1,7 +1,8 @@
 """Run from the repo root with a packaged Scribe build:
 
 nix shell nixpkgs#sway-unwrapped -c python3 -B desktop/tests/native-bench.py ./result/bin/scribe
-Append --gpu for GLES2 Sway on renderD128 + Vulkan Scribe; --scale 1.25 for
+Default --gpu uses GLES2 Sway on renderD128 + Vulkan Scribe (--no-gpu for pixman).
+Use --geometry instead of timing for real CodeMirror glyph clicks; --scale 1.25 for
 fractional scale and quarter-pixel probes. MouseEvent client coordinates may
 be integer-quantized in WebKit. --verify-frames requires strace; discard its timings.
 
@@ -26,10 +27,13 @@ import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('binary', type=Path)
-parser.add_argument('--gpu', action='store_true', help='require vkInstanced and zeroCopy=true')
-parser.add_argument('--scale', type=float, default=1, choices=[1, 1.25, 1.5, 1.75, 2])
+parser.add_argument('--gpu', action=argparse.BooleanOptionalAction, default=True, help='require vkInstanced and zeroCopy=true')
+parser.add_argument('--geometry', action='store_true', help='check glyph hit testing and caret instead of timing')
+parser.add_argument('--scale', type=float, default=1, choices=[1, 1.25, 1.5, 1.6, 1.75, 2])
 parser.add_argument('--verify-frames', action='store_true', help='trace WPE frame transport (not for timing)')
 args = parser.parse_args()
+if args.geometry and args.verify_frames:
+    parser.error('--verify-frames requires the timing workload')
 binary = args.binary.resolve(strict=True)
 ui = binary.parents[1] / 'share/scribe/ui'
 root = Path(tempfile.mkdtemp(prefix='scribe-native-'))
@@ -114,25 +118,66 @@ def stats(values):
     return dict(n=len(values), median=round(statistics.median(values), 2), p95=round(sorted(values)[math.ceil(.95 * len(values))-1], 2))
 
 
+def geometry(targets, width, height):
+    results = []
+    for target in targets:
+        x, y = target['x'], target['y']
+        start_index = len(reports)
+        mouse(1, round(4*(x+220)), round(4*y), 4*width, 4*height)
+        time.sleep(.08)
+        mouse(2, 272, 1)
+        time.sleep(.05)
+        mouse(2, 272, 0)
+        wait(lambda: len(reports) > start_index)
+        click = reports[start_index]['click']
+        dx, dy = click['x'] - x, click['y'] - y
+        pointer = click['pointer']
+        delta = [pointer['x'] - x, pointer['y'] - y]
+        # Report transport rounding separately; gate on actual hit and both caret boxes.
+        ok = (target['expected'] == target['intended'] == click['delivered'] == click['head'] == click['anchor']
+              and all(box and abs(box['left'] - target['edge']) <= 1 and box['top'] <= y <= box['bottom']
+                      for box in (click['caret'], click['dom'])))
+        results.append(dict(target=target, click=click, delta=[dx, dy], pointer_delta=delta, ok=bool(ok)))
+        print('glyph', target['row'], target['column'], 'delta_css', dx, dy, 'pointer', delta,
+              'expected/intended/delivered/head', target['expected'], target['intended'], click['delivered'],
+              click['head'], 'caret', click['caret'], 'ok', ok)
+    summary = dict(requested=args.scale, sway=output['scale'], dpr=ready['dpr'], logical=[width, height], results=results)
+    (root / 'geometry.json').write_text(json.dumps(summary, indent=2))
+    if not all(r['ok'] for r in results):
+        raise RuntimeError(f'Geometry mismatch; see {root}/geometry.json')
+
+
 try:
     start('sway.log', 'sway', '-c', root / 'config')
     wait(lambda: list(root.glob('sway-ipc*.sock')) and list(root.glob('wayland-?')))
     env['WAYLAND_DISPLAY'] = next(root.glob('wayland-?')).name
+    ipc = next(root.glob('sway-ipc*.sock'))
+    output, = json.loads(sp.check_output(['swaymsg', '-s', ipc, '-rt', 'get_outputs'], env=env))
+    width, height = output['rect']['width'], output['rect']['height']
+    print('requested', args.scale, 'sway', output['scale'], 'logical', width, height, flush=True)
+    if args.geometry:
+        env['SCRIBE_UI_URL'] += '&geometry=1'
     mouse = virtual_mouse(root / env['WAYLAND_DISPLAY'])
     if args.verify_frames:
         start('app.log', 'strace', '-f', '-e', 'sendmsg', '-s', '8', '-xx', '-o', root / 'frames.trace', binary)
     else:
         start('app.log', binary)
-    wait(lambda: any(isinstance(r, dict) and r.get('line', '').startswith('Row 0000') for r in reports))
-    time.sleep(.6)
+    wait(lambda: any(isinstance(r, dict) for r in reports))
     ready = next(r for r in reports if isinstance(r, dict))
-    print(ready, flush=True)
+    print({k: v for k, v in ready.items() if k != 'targets'}, flush=True)
+    if not (ready.get('line') or '').startswith('Row 0000'):
+        raise RuntimeError('Fixture not ready')
+    time.sleep(.6)
     backend = next(line for line in (root / 'app.log').read_text().splitlines() if 'scribe: backend=' in line)
     print(backend, flush=True)
     if args.gpu and 'vkInstanced zeroCopy=true' not in backend:
         raise RuntimeError('GPU run fell back; see app.log')
-    if ready['height'] != 800 or ready['width'] != 1060 or ready['dpr'] != args.scale:
-        raise RuntimeError('Expected logical 1280x800 with 220px sidebar and requested DPR')
+    if (ready['height'] != height or ready['width'] != width - 220 or
+            abs(ready['dpr'] - output['scale']) > .005):
+        raise RuntimeError('Expected Sway logical size with 220px sidebar and effective DPR')
+    if args.geometry:
+        geometry(ready['targets'], width, height)
+        raise SystemExit(0)
     # Stationary samples distinguish position error from coalescing during drag.
     errors, pointer_errors = [], []
     samples = [(423, 105), (884, 317), (955, 645), (610, 473)]
@@ -141,7 +186,7 @@ try:
     samples.append((480, 160))
     for x, y in samples:
         start_index = len(reports)
-        mouse(1, round(4*x), round(4*y), 5120, 3200)
+        mouse(1, round(4*x), round(4*y), 4*width, 4*height)
         wait(lambda: any(e[0] == 'mousemove' for batch in reports[start_index:] for e in batch))
         latest = {e[0]: e for batch in reports[start_index:] for e in batch}
         for kind, dest in [('mousemove', errors), ('pointermove', pointer_errors)]:
@@ -159,7 +204,7 @@ try:
             x, y = 480 + i * 2, 160 + i * 2
             t = time.time() * 1000
             if phase == 'selection':
-                mouse(1, x, y, 1280, 800)
+                mouse(1, x, y, width, height)
             else:
                 mouse(3, 0, 15 * 256)
             sent.append([t, x, y])
