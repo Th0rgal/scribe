@@ -158,14 +158,15 @@ def geometry(targets, width, height):
     drag = reports[start_index]['click']
     if drag['buttons'] or drag['head'] >= drag['anchor']:
         raise RuntimeError(f'Lost or empty cross-sidebar release: {drag}')
-    target = targets[1]
+    # The floating palette occupies the row just above the active endpoint.
+    target = targets[0]
     mouse(1, round(4*(target['x']+220)), round(4*target['y']), 4*width, 4*height)
     time.sleep(.1)
     mouse(2, 272, 1)
     mouse(2, 272, 0)
     wait(lambda: len(reports) > start_index + 1)
     fresh = reports[start_index + 1]['click']
-    if fresh['head'] != fresh['anchor'] or fresh['head'] != target['expected']:
+    if not fresh['inEditor'] or fresh['head'] != fresh['anchor'] or fresh['head'] != target['expected']:
         raise RuntimeError(f'Caret after sidebar release: {fresh}')
     print('reverse drag across sidebar and fresh caret passed')
 

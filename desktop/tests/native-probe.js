@@ -42,7 +42,7 @@ window.addEventListener('load', async () => {
       }, true);
       window.addEventListener('mousedown', e => {
         const x = e.clientX, y = e.clientY;
-        down = {x, y, pointer, delivered:view.posAtCoords({x, y})};
+        down = {x, y, pointer, target:e.target.className, inEditor:view.contentDOM.contains(e.target), delivered:view.posAtCoords({x, y})};
         pointer = null;
       }, true);
       window.addEventListener('mouseup', e => requestAnimationFrame(() => {
