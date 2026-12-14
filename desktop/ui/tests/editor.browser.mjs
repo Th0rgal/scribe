@@ -6,14 +6,25 @@ import { createServer } from 'vite';
 
 const passage = 'Café 👩🏽‍💻 é 東京';
 const markdown = ['Start', `[link](https://example.invalid/${'long'.repeat(120)}) **formatted**`, passage, 'Last line', ''].join('\n');
-const server = await createServer({ server: { host: '127.0.0.1', port: 0, hmr: false }, optimizeDeps: { include: [] } });
+const server = await createServer({
+  server: { host: '127.0.0.1', port: 0, hmr: false },
+  optimizeDeps: { include: [] },
+  plugins: [{
+    name: 'editor-test-probe',
+    resolveId: id => id === '/probe.js' ? id : null,
+    load: id => id === '/probe.js' ? `export { EditorView } from '@codemirror/view'` : null,
+  }],
+});
 let browser;
 try {
   await server.listen();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
-  for (const theme of ['dark', 'light']) {
-    const page = await browser.newPage({ colorScheme: theme, viewport: { width: 1200, height: 800 } });
+  const { geometry } = await import('./geometry.mjs');
+  for (const [index, scale] of [1, 1.25, 1.5, 1.6, 1.75, 2].entries()) {
+    const theme = index % 2 ? 'light' : 'dark';
+    const [width, height] = [[1200, 800], [1120, 760], [1440, 900], [1280, 720], [1024, 768], [1366, 820]][index];
+    const page = await browser.newPage({ colorScheme: theme, deviceScaleFactor: scale, viewport: { width, height } });
     page.setDefaultTimeout(10000);
     page.setDefaultNavigationTimeout(45000);
     const errors = [], prompts = [];
@@ -63,6 +74,17 @@ try {
     await key('Control+End');
     await page.locator('.et-plus').click();
     await page.locator('.et-menu input:focus').waitFor();
+    for (const event of ['blur', 'pointercancel']) {
+      await page.keyboard.type('todo');
+      await page.evaluate(type => window.dispatchEvent(type === 'blur' ? new Event(type) : new PointerEvent(type)), event);
+      await settle();
+      assert.equal(await page.locator('.et-menu').isVisible(), false);
+      if (event === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await page.locator('.cm-content:focus').waitFor();
+      await page.locator('.et-plus').click();
+      await page.locator('.et-menu input:focus').waitFor();
+      assert.equal(await page.locator('.et-menu input').inputValue(), '');
+    }
     await page.keyboard.type('todo');
     await key('Enter');
     assert.equal(await line(4).textContent(), '- [ ] ');
@@ -118,6 +140,8 @@ try {
     await replace.click();
     await page.getByText(/Note or selection changed/).waitFor();
     assert.equal(await page.locator('.cp-review').count(), 0);
+    await page.getByLabel('Close Copilot').click();
+    await geometry(page, scale);
     assert.deepEqual(errors, []);
     await page.close();
   }
