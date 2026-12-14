@@ -357,6 +357,8 @@ structure LiveApp where
   pointerSub : Option (Int × Int) := none
   grab : Option PointerGrab := none
   windowActive : Bool := true
+  scrollOwner : Option PointerOwner := none
+  scrollRemainder : Int × Int := (0, 0)
   lastEventMs : Nat := 0
   lastRowClickId : String := ""
   lastRowClickMs : Nat := 0
@@ -526,7 +528,18 @@ private def cancelGesture (a : LiveApp) : LiveApp :=
   let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
   let layout := { st.shellLayout with resizingDivider := false }
   let ui := { st with hoveredHitId := none, sidebarScroll := sp, shellLayout := layout }
-  { a with grab := none, webCursorShape := 1, ui }
+  { a with grab := none, scrollOwner := none, scrollRemainder := (0, 0), webCursorShape := 1, ui }
+
+/-- WPE flags: SUBPX = 1, FINGER = 2, STOP = 4. Preserve fractions of a
+    Wayland subpixel across samples, with symmetric rounding on direction changes. -/
+private def webScroll (a : LiveApp) (dx dy : Int) (finger : Bool) : LiveApp :=
+  let gain : Int := if finger then 53 else 112
+  let (rx, ry) := a.scrollRemainder
+  let x := dx * gain + rx
+  let y := dy * gain + ry
+  let next := { a with scrollOwner := some .stage, scrollRemainder := (x.tmod 32, y.tmod 32) }
+  enqueueWebInput next (.scroll (Int32.ofInt (x.tdiv 32)) (Int32.ofInt (y.tdiv 32))
+    (wpeMods a.modsHeld) (if finger then 3 else 1))
 
 private def stageMove (a : LiveApp) (sc sb : Nat) (x y : Int) : LiveApp :=
   let (wx, wy) := webStagePointDev sc sb x y
@@ -749,25 +762,29 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
 
   | .scroll x _ dx dy =>
     let lx : Int := x / (subPerPx : Int)
-    if modalOpen then (a, none)
-    else if lx < sbLogW then
+    let finger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
+    if modalOpen || st.shellLayout.resizingDivider then (a, none)
+    else if lx < sbLogW && !a.stageGrab then
       let contentRowsH := a.cachedRows.size * 32 + 24
       let viewRowsH := max 120 (vh.toNat - 75)
       let limit := contentRowsH - min contentRowsH viewRowsH
       let sp0 := { st.sidebarScroll with limitPx := limit }
-      let sp1 := sp0.applyScrollDelta dy a.lastEventMs true
-      (refreshCaches { a with ui := { st with sidebarScroll := sp1 } }, some vp)
+      let sp1 := sp0.applyScrollDelta dy a.lastEventMs finger
+      let a0 := if a.scrollOwner == some .stage then enqueueWebInput a (.scroll 0 0 0 5) else a
+      ({ a0 with ui := { st with sidebarScroll := sp1 }, scrollOwner := some .native, scrollRemainder := (0, 0) }, some vp)
     else
-      -- Forward sub-pixel scroll delta to WPE WebKit editorial canvas
-      let dxPx : Int32 := Int32.ofInt ((dx * 165) / 6400)
-      let dyPx : Int32 := Int32.ofInt ((dy * 165) / 6400)
-      (enqueueWebInput a (.scroll dxPx dyPx (wpeMods a.modsHeld) 0), none)
+      let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
+      (webScroll { a with ui := { st with sidebarScroll := sp } } dx dy finger, none)
 
   | .scrollStop isFinger =>
-    if !modalOpen && a.pointerLogX < sbLogW then
-      let sp1 := st.sidebarScroll.onScrollStop isFinger a.lastEventMs
-      ({ a with ui := { st with sidebarScroll := sp1 } }, if sp1.coasting then some vp else none)
-    else (a, none)
+    -- A hold is an unconditional brake, even if the pointer has crossed surfaces.
+    let lift := isFinger && !modalOpen
+    let sp := st.sidebarScroll.onScrollStop (lift && a.scrollOwner == some .native) a.lastEventMs
+    let a0 := { a with ui := { st with sidebarScroll := sp }, scrollOwner := none, scrollRemainder := (0, 0) }
+    let a1 := if !lift || a.scrollOwner == some .stage then
+        enqueueWebInput a0 (.scroll 0 0 (wpeMods a.modsHeld) (if lift then 7 else 5))
+      else a0
+    (a1, if sp.coasting then some vp else none)
 
   | .scrollTo _ off =>
     ({ a with ui := { st with sidebarScroll := { st.sidebarScroll with offsetPx := off / 64 } } }, some vp)
@@ -1012,6 +1029,18 @@ def runSelfTest : IO UInt32 := do
       unless wx + sb == wy && residual >= 0 && residual < 7680 do
         IO.eprintln s!"FAIL: stage transform at scale120={sc}, x={x}"
         return 1
+
+  let tiny := input {} (.scroll (500*64) 640 1 (-1))
+  let endFlick := input (input tiny (.scroll (500*64) 640 1 (-1))) (.scrollStop true)
+  let brake := input endFlick (.scrollStop false)
+  let wheel := (handleEvent { app := {}, wayland := { axisSource := 0 } } {} (.scroll (500*64) 640 0 64)).1
+  unless (match brake.pendingWeb, wheel.pendingWeb with
+    | [.sendInput (.scroll 1 (-1) _ 3), .sendInput (.scroll 2 (-2) _ 3),
+       .sendInput (.scroll 0 0 _ 7), .sendInput (.scroll 0 0 _ 5)],
+      [.sendInput (.scroll 0 224 _ 1)] => true
+    | _, _ => false) do
+    IO.eprintln "FAIL: lost fractional scroll, wheel source, lift or hold brake"
+    return 1
 
   -- 4. Verify `LeanUI.WebView` IPC / fallback contract
   WebView.selfTest
