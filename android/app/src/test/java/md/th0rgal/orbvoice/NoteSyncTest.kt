@@ -21,6 +21,23 @@ class NoteSyncTest {
     private fun disk() = VoiceNoteStore.loadRecords(dir).single()
     private fun edit(note: VoiceNote, body: String) = VoiceNoteStore.saveEdit(null, note, note.copy(body = body))!!
 
+    @Test fun earlierRootDraftCannotClaimRecoveredPhoneRevision() {
+        val note = VoiceNote("a", "To do:", 1, 0, "", File(dir,"a.md").path,
+            File(dir,"a.json").path, "text", 0, body = "first\n\nsecond")
+        VoiceNoteStore.saveEdit(null, note, note, true)
+        val full = note.markdown()
+        val old = "# Draft\n\nfirst"
+        val remotes = listOf(
+            HindsightSyncClient.RemoteNote("a", "scribe/a.md", "a.md", "Draft", old, sha256(old), 1),
+            HindsightSyncClient.RemoteNote("phone__a", "scribe/phone/a.md", "phone/a.md", "To do:", full, sha256(full), 2)
+        )
+        VoiceNoteStore.mergeRemoteNotes(dir, remotes)
+        VoiceNoteStore.mergeRemoteNotes(dir, remotes.reversed())
+        assertEquals("scribe/phone/a.md", disk().documentId())
+        assertEquals(full, disk().markdown())
+        assertTrue(disk().isClean())
+    }
+
     @Test fun exactMarkerPreservesRecoveryFiles() {
         assertEquals(0, merge(marker))
         merge(original)

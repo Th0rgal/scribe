@@ -507,8 +507,23 @@ object VoiceNoteStore {
     internal fun mergeRemoteNotes(dir: File, remotes: List<HindsightSyncClient.RemoteNote>, editing: String? = null): Int = synchronized(ioLock) {
         if (remotes.isEmpty()) return 0
         val existing = loadRecords(dir)
-        val byDocId = existing.filter { it.hindsightDocId.isNotBlank() }.associateBy { it.hindsightDocId }
-        val byId = existing.associateBy { it.id }
+        // Older Android builds could leave a newer edit unbound while the root
+        // document held an earlier autosave. Match the exact revision in phone/
+        // before considering the root by ID, regardless of inventory ordering.
+        val byId = existing.associateBy { it.id }.toMutableMap()
+        val remoteByDoc = remotes.associateBy { it.docId }
+        for (note in existing) {
+            if (note.hidden || note.id == editing || note.hindsightDocId.isNotBlank() ||
+                note.syncedContentHash.isNotBlank() || note.attemptedHash.isNotBlank()) continue
+            val phone = remoteByDoc["scribe/phone/${note.id}.md"] ?: continue
+            if (phone.contentHash != HindsightSyncClient.sha256(note.markdown()) ||
+                HindsightSyncClient.deletionBase(phone.markdown) != null || existing.any { it.hindsightDocId == phone.docId }) continue
+            val matched = note.copy(hindsightDocId = phone.docId, syncedToSpark = true,
+                syncedContentHash = phone.contentHash, syncedLocalHash = phone.contentHash)
+            patch(matched)
+            byId[note.id] = matched
+        }
+        val byDocId = byId.values.filter { it.hindsightDocId.isNotBlank() }.associateBy { it.hindsightDocId }
         var pulled = 0
 
         for (remote in remotes) {
