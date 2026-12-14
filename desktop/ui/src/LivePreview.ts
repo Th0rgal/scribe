@@ -240,6 +240,7 @@ const decorations = ViewPlugin.fromClass(class {
     if (event.isPrimary && event.button === 0) this.pointer = event.pointerId;
   };
   release = (event: Event) => {
+    if (event instanceof CustomEvent && event.detail !== false) return;
     if (this.pointer === null || ('pointerId' in event && event.pointerId !== this.pointer)) return;
     this.pointer = null;
     // Reconcile even if mouseup itself doesn't change the selection.
@@ -253,12 +254,14 @@ const decorations = ViewPlugin.fromClass(class {
     for (const name of ['pointerup', 'pointercancel', 'dragend']) win.addEventListener(name, this.release, true);
     // Element blur during initial focus transfer must not thaw a new drag.
     win.addEventListener('blur', this.release);
+    win.addEventListener('orb:window-focus', this.release);
   }
   destroy() {
     this.view.contentDOM.removeEventListener('pointerdown', this.down, true);
     const win = this.view.contentDOM.ownerDocument.defaultView!;
     for (const name of ['pointerup', 'pointercancel', 'dragend']) win.removeEventListener(name, this.release, true);
     win.removeEventListener('blur', this.release);
+    win.removeEventListener('orb:window-focus', this.release);
   }
   update(update: ViewUpdate) {
     if (update.docChanged) this.pointer = null;

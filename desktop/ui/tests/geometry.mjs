@@ -91,6 +91,45 @@ export async function geometry(page, scale) {
   await settle();
   assert.ok((await pane.boundingBox()).width < before.width, 'resized Copilot');
   await click(2, 'S');
+  // Keep the real mouse held: cancellation must stop CodeMirror's edge timer
+  // without help from a later mousemove or mouseup (including in raw mode).
+  const snapshot = () => page.evaluate(() => {
+    const view = window.testView, { anchor, head } = view.state.selection.main;
+    return { top: view.scrollDOM.scrollTop, anchor, head };
+  });
+  for (const reason of ['orb:window-focus', 'blur', 'pointercancel']) {
+    if (reason === 'pointercancel') {
+      await page.getByLabel('Note options').click();
+      await page.getByText('Raw Markdown', { exact: true }).click();
+      await page.locator('.cm-content').focus();
+    }
+    await key('Control+Home');
+    await settle();
+    const start = await point(1, 'c');
+    const box = await page.locator('.cm-scroller').boundingBox();
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move(start.x, Math.min(page.viewportSize().height, box.y + box.height) - 1, { steps: 5 });
+    const initial = await snapshot();
+    await page.waitForFunction(({ top, head }) => window.testView.scrollDOM.scrollTop > top + 20 &&
+      window.testView.state.selection.main.head > head, initial);
+    await page.evaluate(reason => {
+      if (reason === 'orb:window-focus') window.dispatchEvent(new CustomEvent(reason, { detail: false }));
+      else if (reason === 'pointercancel') window.dispatchEvent(new PointerEvent(reason, { pointerId: 1, isPrimary: true }));
+      else window.dispatchEvent(new Event(reason));
+    }, reason);
+    await settle();
+    const stopped = await snapshot();
+    assert.ok(stopped.head > stopped.anchor);
+    await page.waitForTimeout(250); // five CodeMirror autoscroll ticks
+    assert.deepEqual(await snapshot(), stopped, `${reason} must stop drag selection and scrolling`);
+    assert.equal(await page.locator('.et-selection').isVisible(), false);
+    await page.mouse.up();
+    await page.evaluate(reason => {
+      if (reason === 'orb:window-focus') window.dispatchEvent(new CustomEvent(reason, { detail: true }));
+      else if (reason === 'blur') window.dispatchEvent(new Event('focus'));
+    }, reason);
+  }
   await key('Control+End');
   await page.waitForFunction(() => window.testView.scrollDOM.scrollTop > 10000);
   await settle();
