@@ -255,6 +255,14 @@ try:
             targets = {(x-220, y): t for t, x, y in sent}
             moves = [e for e in events if e[0] == 'mousemove' and e[4] == 1]
             delays = [e[1] - targets[tuple(e[2:4])] for e in moves if tuple(e[2:4]) in targets]
+            # Compare to the nearest injected sample on the known 2px diagonal;
+            # fractional PointerEvent coordinates avoid integer MouseEvent truncation.
+            samples = [e for e in events if e[0] == 'pointermove' and e[4] == 1]
+            matches = [(e, round((e[2]-260)/2)) for e in samples]
+            pointer_delays = [e[1]-sent[i][0] for e, i in matches if 0 <= i < len(sent)
+                              and abs(e[2]+220-sent[i][1]) < 1 and abs(e[3]-sent[i][2]) < 1]
+            print('pointer_send_to_DOM_ms', stats(pointer_delays), 'slow_frames_gt_16ms',
+                  sum(r[2] > 16000 for r in active))
             up = next(e for e in events if e[0] == 'mouseup')
             print('drag_moves', len(moves), 'of', len(sent), 'matched_send_to_DOM_ms', stats(delays),
                   'release_error_px', math.hypot(up[2]-618, up[3]-518), 'selected_chars', up[6])

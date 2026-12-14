@@ -63,7 +63,7 @@ window.addEventListener('load', async () => {
   const events = [];
   // PointerEvent can retain subpixels where MouseEvent truncates coordinates.
   window.addEventListener('pointermove', e => {
-    if (!e.buttons) events.push(['pointermove', Date.now(), e.clientX, e.clientY]);
+    events.push(['pointermove', Date.now(), e.clientX, e.clientY, e.buttons]);
   }, {capture:true, passive:true});
   for (const type of ['mousedown', 'mousemove', 'mouseup', 'wheel', 'scroll']) {
     window.addEventListener(type, e => {
