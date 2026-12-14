@@ -1,12 +1,16 @@
 """Run from the repo root with a packaged Scribe build:
 
 nix shell nixpkgs#sway-unwrapped -c python3 -B desktop/tests/native-bench.py ./result/bin/scribe
+Append --gpu for GLES2 Sway on renderD128 + Vulkan Scribe; --scale 1.25 for
+fractional scale and quarter-pixel probes. MouseEvent client coordinates may
+be integer-quantized in WebKit. --verify-frames requires strace; discard its timings.
 
 The fixture serves the build's UI with stub APIs on an already-bound ephemeral
 port, so the wrapper never starts locald. Raw logs remain in the printed directory.
 Frame intervals exclude the first (idle) gap. Latency uses host and WPE wall time,
 not compositor presentation time. Compare only like backends and similar host load.
 """
+import argparse
 import http.server
 import json
 import math
@@ -15,12 +19,18 @@ from pathlib import Path
 import signal
 import statistics
 import subprocess as sp
-import sys
+from native_pointer import virtual_mouse
 import tempfile
 import threading
 import time
 
-binary = Path(sys.argv[1]).resolve(strict=True)
+parser = argparse.ArgumentParser()
+parser.add_argument('binary', type=Path)
+parser.add_argument('--gpu', action='store_true', help='require vkInstanced and zeroCopy=true')
+parser.add_argument('--scale', type=float, default=1, choices=[1, 1.25, 1.5, 1.75, 2])
+parser.add_argument('--verify-frames', action='store_true', help='trace WPE frame transport (not for timing)')
+args = parser.parse_args()
+binary = args.binary.resolve(strict=True)
 ui = binary.parents[1] / 'share/scribe/ui'
 root = Path(tempfile.mkdtemp(prefix='scribe-native-'))
 print(binary, root, flush=True)
@@ -68,7 +78,18 @@ env = dict(PATH=os.environ['PATH'], HOME=str(root), XDG_RUNTIME_DIR=str(root), T
            LANG='C.UTF-8', WLR_BACKENDS='headless', WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1',
            DBUS_SESSION_BUS_ADDRESS='disabled:', SCRIBE_PORT=port, SCRIBE_THEME='light', LEANUI_STATS='1',
            SCRIBE_UI_URL=f'http://127.0.0.1:{port}/?open=fixture.md', XDG_DATA_DIRS='/run/current-system/sw/share')
-(root / 'config').write_text('xwayland disable\ndefault_border none\noutput * mode 1280x800\nseat seat0 fallback true\n')
+if args.gpu:
+    env.update(WLR_RENDERER='gles2', WLR_RENDER_DRM_DEVICE='/dev/dri/renderD128', ORB_LEANUI_GPU='1')
+    for key in ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES', 'VK_ADD_DRIVER_FILES', 'DRI_PRIME',
+                'MESA_VK_DEVICE_SELECT', '__EGL_VENDOR_LIBRARY_FILENAMES', 'LIBGL_DRIVERS_PATH'):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    driver = Path('/run/opengl-driver')
+    if driver.is_dir():
+        env['XDG_DATA_DIRS'] = str(driver / 'share') + ':' + env['XDG_DATA_DIRS']
+        env['LD_LIBRARY_PATH'] = str(driver / 'lib')
+mode = f'{int(1280*args.scale)}x{int(800*args.scale)}'
+(root / 'config').write_text(f'xwayland disable\ndefault_border none\noutput * mode {mode} scale {args.scale}\nseat seat0 fallback true\n')
 processes = []
 
 
@@ -78,7 +99,7 @@ def start(name, *args):
 
 
 def wait(test):
-    for _ in range(200):
+    for _ in range(900 if args.verify_frames else 300):
         if test():
             return
         if any(p.poll() is not None for p in processes):
@@ -97,24 +118,37 @@ try:
     start('sway.log', 'sway', '-c', root / 'config')
     wait(lambda: list(root.glob('sway-ipc*.sock')) and list(root.glob('wayland-?')))
     env['WAYLAND_DISPLAY'] = next(root.glob('wayland-?')).name
-    from native_pointer import virtual_mouse
     mouse = virtual_mouse(root / env['WAYLAND_DISPLAY'])
-    start('app.log', binary)
+    if args.verify_frames:
+        start('app.log', 'strace', '-f', '-e', 'sendmsg', '-s', '8', '-xx', '-o', root / 'frames.trace', binary)
+    else:
+        start('app.log', binary)
     wait(lambda: any(isinstance(r, dict) and r.get('line', '').startswith('Row 0000') for r in reports))
     time.sleep(.6)
     ready = next(r for r in reports if isinstance(r, dict))
     print(ready, flush=True)
-    if ready['height'] != 800 or ready['width'] != 1060:
-        raise RuntimeError('Expected scale 1, 1280x800 with a 220px sidebar')
+    backend = next(line for line in (root / 'app.log').read_text().splitlines() if 'scribe: backend=' in line)
+    print(backend, flush=True)
+    if args.gpu and 'vkInstanced zeroCopy=true' not in backend:
+        raise RuntimeError('GPU run fell back; see app.log')
+    if ready['height'] != 800 or ready['width'] != 1060 or ready['dpr'] != args.scale:
+        raise RuntimeError('Expected logical 1280x800 with 220px sidebar and requested DPR')
     # Stationary samples distinguish position error from coalescing during drag.
-    errors = []
-    for x, y in [(423, 105), (884, 317), (955, 645), (610, 473), (480, 160)]:
+    errors, pointer_errors = [], []
+    samples = [(423, 105), (884, 317), (955, 645), (610, 473)]
+    if args.scale != 1:
+        samples.extend([(541.25, 222.75), (688.5, 333.5), (812.75, 444.25)])
+    samples.append((480, 160))
+    for x, y in samples:
         start_index = len(reports)
-        mouse(1, x, y, 1280, 800)
+        mouse(1, round(4*x), round(4*y), 5120, 3200)
         wait(lambda: any(e[0] == 'mousemove' for batch in reports[start_index:] for e in batch))
-        move = next(e for batch in reversed(reports[start_index:]) for e in reversed(batch) if e[0] == 'mousemove')
-        errors.append(math.hypot(move[2] - (x - 220), move[3] - y))
-    print('stationary_error_px', errors, flush=True)
+        latest = {e[0]: e for batch in reports[start_index:] for e in batch}
+        for kind, dest in [('mousemove', errors), ('pointermove', pointer_errors)]:
+            move = latest.get(kind)
+            dest.append([move[2] - (x - 220), move[3] - y] if move else None)
+    print('stationary_delta_css_px', errors, 'pointer_delta_css_px', pointer_errors, flush=True)
+    (root / 'positions.json').write_text(json.dumps(dict(targets=samples, deltas=errors, pointer=pointer_errors)))
     time.sleep(.5)
     for phase in ['selection', 'scroll']:
         begin = time.monotonic() * 1000
@@ -136,8 +170,16 @@ try:
         time.sleep(1)
         (root / phase).write_text(json.dumps(dict(begin_ms=begin, end_ms=end, inputs=sent)))
         events = [e for batch in reports if isinstance(batch, list) for e in batch]
-        rows = [list(map(int, row.split())) for row in (root / 'leanui-stats.log').read_text().splitlines()[1:]]
+        header, *lines = (root / 'leanui-stats.log').read_text().splitlines()
+        if header.split()[:4] != ['t_ms', 'poll_us', 'render_us', 'since_prev_us']:
+            raise RuntimeError(f'Unexpected LeanUI stats: {header}')
+        rows = [list(map(int, row.split()[:4])) for row in lines]
+        # t_ms is truncated to milliseconds; successive differences can be off by ~1ms.
+        if any(abs(b[0] - a[0] - b[3]/1000) > 1.001 for a, b in zip(rows, rows[1:])):
+            raise RuntimeError('LeanUI interval units disagree with monotonic timestamps')
         active = [r for r in rows if begin <= r[0] <= end]
+        if len(active) < 2:
+            raise RuntimeError(f'Insufficient LeanUI frames during {phase}')
         print(phase, 'interval_ms', stats([r[3]/1000 for r in active[1:]]),
               'render_ms', stats([r[2]/1000 for r in active]), flush=True)
         if phase == 'selection':
@@ -155,6 +197,21 @@ try:
             print('scroll_events', len(offsets), 'max_scrollTop', max(offsets, default=0))
             if not offsets:
                 raise RuntimeError('No DOM scroll')
+    if args.verify_frames:
+        # LeanUI webview wire header (type, payload size) followed by SCM_RIGHTS.
+        # Trace our child process tree only; never attach to an existing app.
+        packets = [line for line in (root / 'frames.trace').read_text().splitlines()
+                   if 'sendmsg(3,' in line and 'SCM_RIGHTS' in line and 'iov_len=8}' in line]
+
+        def count_frames(kind, size):
+            header = kind.to_bytes(4, 'little') + size.to_bytes(4, 'little')
+            encoded = ''.join(f'\\x{byte:02x}' for byte in header)
+            return sum(f'iov_base="{encoded}"' in line for line in packets)
+
+        dma, copied = count_frames(106, 60), count_frames(101, 20)
+        print('WPE frame sends: DMA-BUF', dma, 'copied', copied)
+        if not (dma or copied) or (args.gpu and (not dma or copied)):
+            raise RuntimeError('Unexpected WPE transport; inspect frames.trace')
 finally:
     for p in reversed(processes):
         try:
