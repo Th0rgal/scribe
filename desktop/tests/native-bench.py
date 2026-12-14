@@ -145,6 +145,29 @@ def geometry(targets, width, height):
     (root / 'geometry.json').write_text(json.dumps(summary, indent=2))
     if not all(r['ok'] for r in results):
         raise RuntimeError(f'Geometry mismatch; see {root}/geometry.json')
+    # Drag backwards across the divider and release inside native chrome. A
+    # subsequent click must place a fresh caret, not extend a stuck selection.
+    time.sleep(.5)
+    start_index = len(reports)
+    mouse(2, 272, 1)
+    for x in (860, 670, 400, 221, 100):
+        mouse(1, x, 280, width, height)
+        time.sleep(.06)
+    mouse(2, 272, 0)
+    wait(lambda: len(reports) > start_index)
+    drag = reports[start_index]['click']
+    if drag['buttons'] or drag['head'] >= drag['anchor']:
+        raise RuntimeError(f'Lost or empty cross-sidebar release: {drag}')
+    target = targets[1]
+    mouse(1, round(4*(target['x']+220)), round(4*target['y']), 4*width, 4*height)
+    time.sleep(.1)
+    mouse(2, 272, 1)
+    mouse(2, 272, 0)
+    wait(lambda: len(reports) > start_index + 1)
+    fresh = reports[start_index + 1]['click']
+    if fresh['head'] != fresh['anchor'] or fresh['head'] != target['expected']:
+        raise RuntimeError(f'Caret after sidebar release: {fresh}')
+    print('reverse drag across sidebar and fresh caret passed')
 
 
 try:

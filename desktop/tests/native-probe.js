@@ -45,12 +45,14 @@ window.addEventListener('load', async () => {
         down = {x, y, pointer, delivered:view.posAtCoords({x, y})};
         pointer = null;
       }, true);
-      window.addEventListener('mouseup', () => requestAnimationFrame(() => {
+      window.addEventListener('mouseup', e => requestAnimationFrame(() => {
+        const cursor = view.dom.querySelector('.cm-cursor-primary, .cm-cursor');
         const {head, anchor} = view.state.selection.main;
         const caret = view.coordsAtPos(head);
         const selection = getSelection();
         const dom = selection.rangeCount && selection.getRangeAt(0).getBoundingClientRect();
-        post({click:{...down, head, anchor, caret:caret && rect(caret), dom:dom && rect(dom)}});
+        post({click:{...down, head, anchor, buttons:e.buttons, painted:cursor && rect(cursor.getBoundingClientRect()),
+          caret:caret && rect(caret), dom:dom && rect(dom)}});
       }), true);
       post({width:innerWidth, height:innerHeight, dpr:devicePixelRatio, line:view.state.doc.line(1).text, targets});
     } catch (error) {
