@@ -219,7 +219,11 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 rel = body.get("rel_path", "")
                 md = body.get("markdown", "")
                 try:
-                    note = store.write_note(rel, md)
+                    with store.lock:
+                        if 'expected_markdown' in body and store.read_note(rel)['markdown'] != body['expected_markdown']:
+                            self._send_json({'error': 'Note changed on disk'}, 409)
+                            return
+                        note = store.write_note(rel, md)
                 except FileNotFoundError:
                     self._send_json({'error': 'Note was deleted or moved'}, 409)
                     return

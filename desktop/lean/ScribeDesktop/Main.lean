@@ -217,21 +217,13 @@ private def jsonEscape (s : String) : String :=
     else if c == '\t' then acc ++ "\\t"
     else acc.push c) ""
 
-private def percentEncodePath (s : String) : String := Id.run do
-  let hexDigit (n : Nat) : Char :=
-    if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + (n - 10))
-  let mut out := ""
-  for b in s.toUTF8 do
-    let n := b.toNat
-    let safe :=
-      (0x30 <= n && n <= 0x39) || (0x41 <= n && n <= 0x5A) ||
-      (0x61 <= n && n <= 0x7A) || n == 0x2D || n == 0x5F || n == 0x2E
-    if safe then out := out.push (Char.ofNat n)
-    else
-      out := out.push '%'
-      out := out.push (hexDigit (n / 16))
-      out := out.push (hexDigit (n % 16))
-  return out
+-- Expand phone imports even outside the initial four, but respect later collapses.
+private def withNewPhoneFolders (oldTree nodes : List NoteNode) (expanded : List String) : List String :=
+  let folders := nodes.filter (·.kind == .folder)
+  let kept := expanded.filter fun p => (findNodeByPath nodes p).any (·.kind == .folder)
+  let added := folders.filter fun n => n.name.toLower.contains "phone" &&
+    !(findNodeByPath oldTree n.relPath).any (·.kind == .folder) && !kept.contains n.relPath
+  kept ++ added.map (·.relPath)
 
 inductive BgCommand where
   | reloadVault
@@ -239,7 +231,6 @@ inductive BgCommand where
   | createFolder (relPath : String)
   | renamePath (oldRel newRel : String)
   | movePaths (paths : List String) (destFolder : String)
-  | deletePaths (paths : List String)
   | triggerSync
   deriving Repr
 
@@ -318,13 +309,10 @@ private def spawnBgCommand (port : Nat) (notesDir : System.FilePath) (cmd : BgCo
           discard <| curlJson "POST" s!"{base}/api/rename" (some payload)
       let tree ← scanNotesDirectory notesDir
       pushUpdate qRef notify (.treeLoaded tree none true)
-    | .deletePaths paths =>
-      for rel in paths do
-        discard <| curlJson "DELETE" s!"{base}/api/path?path={percentEncodePath rel}"
-      let tree ← scanNotesDirectory notesDir
-      pushUpdate qRef notify (.treeLoaded tree none true)
     | .triggerSync =>
       let (ok, _) ← curlJson "POST" s!"{base}/api/sync" (some "{}")
+      let tree ← scanNotesDirectory notesDir
+      pushUpdate qRef notify (.treeLoaded tree none true)
       pushUpdate qRef notify (.syncDone (if ok then "Hindsight synced" else "Local vault ready"))
 
 -- =============================================================================
@@ -425,6 +413,12 @@ private def enqueueWebInput (a : LiveApp) (ev : WebView.InputEvent) : LiveApp :=
 private def enqueueBg (a : LiveApp) (c : BgCommand) : LiveApp :=
   { a with pendingBg := a.pendingBg ++ [c] }
 
+-- The editor owns the save queue. It must drain writes before DELETE, not after.
+private def deleteInWeb (a : LiveApp) (targets : List String) : LiveApp :=
+  let paths := (LeanUI.Json.arr (targets.toArray.map LeanUI.Json.str)).compress
+  enqueueJs (refreshCaches { a with ui := reduce a.ui .clearSelection })
+    s!"window.__SCRIBE_DELETE_PATHS__ && window.__SCRIBE_DELETE_PATHS__({paths});"
+
 private def syncThemeToWeb (a : LiveApp) : LiveApp :=
   let tStr := if a.ui.theme.isDark then "dark" else "light"
   let cmd := WebCommand.execJs s!"window.__SCRIBE_SET_THEME__ && window.__SCRIBE_SET_THEME__(\"{tStr}\");"
@@ -521,7 +515,7 @@ private def executeContextMenuChoice (a0 : LiveApp) (it : MenuItem) : LiveApp :=
       (if a.ui.activePath.isEmpty then [] else [a.ui.activePath])
     else a.ui.selection.selected
     if targets.isEmpty then a
-    else enqueueBg (refreshCaches { a with ui := reduce a.ui .clearSelection }) (.deletePaths targets)
+    else deleteInWeb a targets
   else a
 
 private def currentViewportLogical (rt : Runtime.RuntimeState LiveApp) : Int × Int :=
@@ -905,7 +899,7 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
         (refreshCaches { a0 with ui := reduce st .markSelectionCut }, some vp)
       else if !st.webFocused && (sym == 0xffff || (primary && sym == 0xff08)) && !st.selection.selected.isEmpty then
         let targets := st.selection.selected
-        (enqueueBg (refreshCaches { a0 with ui := reduce st .clearSelection }) (.deletePaths targets), some vp)
+        (deleteInWeb a0 targets, some vp)
       -- A native selection must not send typing, arrows or undo to the previous note.
       -- Only application shortcuts may transfer keyboard ownership to the web UI.
       else if !st.webFocused && !(primary && ([0x2f, 0x6b, 0x66, 0x6e, 0x72, 0x69] : List UInt32).contains lower) &&
@@ -950,6 +944,8 @@ private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
         let caretOpt := if foc != 0 then some ⟨cx, cy, cw, ch⟩ else none
         ({ a0 with webImeCaret := caretOpt, webImeSession := sess.toNat }, false)
       | .error _ => (a0, false)
+    else if cmd == "vault_changed" then
+      (enqueueBg a0 .reloadVault, true)
     else if cmd == "writing_focus" then
       let enter := (extractJsonBoolField j "enabled").getD false
       let visible := a0.ui.shellLayout.sidebarVisible
@@ -989,6 +985,16 @@ private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
 -- =============================================================================
 
 def runSelfTest : IO UInt32 := do
+  let phone : NoteNode := {
+    kind := .folder, name := "phone", relPath := "phone",
+    children := [{ name := "id.md", relPath := "phone/id.md", title := "Downloaded title" }] }
+  let expanded := withNewPhoneFolders [] [phone] []
+  let rows := buildSidebarRows { tree := [phone], expandedFolders := expanded }
+  unless rows.any (fun row => row.title == "Downloaded title") &&
+      (withNewPhoneFolders [phone] [phone] []).isEmpty do
+    IO.eprintln "FAIL: phone imports should reveal titles without undoing a later collapse"
+    return 1
+
   -- 1. Verify Editorial `LeanUI.Kit.Theme` tokens (`#131110` / `#FBFAF6`, `78%` `0xC7` / `86%` `0xDB` frosted sidebar)
   let darkT := kitTheme .dark true
   let lightT := kitTheme .light true
@@ -1379,7 +1385,7 @@ def main (args : List String) : IO UInt32 := do
     theme := mode
     notesRootLabel := notesDir.toString
     tree := initTree
-    expandedFolders := topFolders
+    expandedFolders := withNewPhoneFolders [] initTree topFolders
     activePath := firstLeaf
     activeFolder := parentRelFolder firstLeaf
     selection := if firstLeaf.isEmpty then {} else ({} : SelectionState String).plainClick firstLeaf
@@ -1415,8 +1421,22 @@ def main (args : List String) : IO UInt32 := do
       -- Background theme & recording status watcher (never blocks render loop!)
       let _ ← IO.asTask do
         let mut lastMode := mode
+        let mut lastSync := none
+        let mut ticks := 0
         while true do
           IO.sleep 1500
+          if ticks % 3 == 0 then
+            let (ok, health) ← curlJson "GET" s!"http://127.0.0.1:{port}/api/health"
+            if ok then
+              if let .ok j := LeanUI.Json.parse health then
+                if let .ok sync := j.getObjVal? "last_sync" then
+                  if let .ok stamp := sync.getObjVal? "synced_at" then
+                    -- Include the first stamp: downloads may finish during WebView startup.
+                    if stamp != .null && some stamp != lastSync then
+                      lastSync := some stamp
+                      let tree ← scanNotesDirectory notesDir
+                      pushUpdate qRef notify (.treeLoaded tree none true)
+          ticks := ticks + 1
           if !explicitTheme then
             let curMode ← detectSystemThemeMode lastMode
             if curMode != lastMode then
@@ -1511,10 +1531,13 @@ def main (args : List String) : IO UInt32 := do
           for u in ups do
             match u with
             | .treeLoaded nodes openAfter reloadWeb =>
-              let valid := visibleTreeOrder { app.ui with tree := nodes }
-              let pruned := app.ui.selection.pruneToVisible valid
-              let nextActive := openAfter.getD app.ui.activePath
-              app := refreshCaches { app with ui := { app.ui with tree := nodes, selection := pruned, activePath := nextActive } }
+              let expanded := withNewPhoneFolders app.ui.tree nodes app.ui.expandedFolders
+              let next := { app.ui with tree := nodes, expandedFolders := expanded }
+              let pruned := next.selection.pruneToVisible (visibleTreeOrder next)
+              let active := openAfter.getD next.activePath
+              let nextActive := if (findNodeByPath nodes active).isSome then active else ""
+              let folder := if (findNodeByPath nodes next.activeFolder).isSome then next.activeFolder else ""
+              app := refreshCaches { app with ui := { next with selection := pruned, activePath := nextActive, activeFolder := folder } }
               if reloadWeb then
                 WebView.execJS app.wv "window.__SCRIBE_RELOAD_TREE__ && window.__SCRIBE_RELOAD_TREE__();"
               if let some target := openAfter then

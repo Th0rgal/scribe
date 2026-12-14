@@ -136,6 +136,10 @@ class SyncTests(unittest.TestCase):
             worker.start()
             client = HTTPConnection(*server.server_address, timeout=3)
             try:
+                body = json.dumps(dict(rel_path=self.path, markdown='stale editor', expected_markdown='outdated'))
+                client.request('POST', '/api/note', body)
+                self.assertEqual(client.getresponse().status, 409)
+                self.assertTrue(self.a.read_note(self.path)['synced'])
                 client.request('DELETE', '/api/path?path=phone%2Fa.md')
                 self.assertEqual(client.getresponse().status, 200)
                 body = json.dumps(dict(rel_path=self.path, markdown='stale editor'))
