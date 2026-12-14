@@ -113,7 +113,9 @@ const BLINK_MS = 600;
 const timerCursorBlink = ViewPlugin.fromClass(
   class {
     timer = 0;
+    readonly windowFocus = () => this.restart();
     constructor(readonly view: EditorView) {
+      window.addEventListener('orb:window-focus', this.windowFocus);
       this.restart();
     }
     update(u: ViewUpdate) {
@@ -123,11 +125,13 @@ const timerCursorBlink = ViewPlugin.fromClass(
       clearInterval(this.timer);
       this.timer = 0;
       const dom = this.view.dom;
-      dom.classList.remove("cm-blinkOff");
-      if (!this.view.hasFocus) return;
+      const inactive = document.documentElement.dataset.windowFocused === 'false';
+      dom.classList.toggle("cm-blinkOff", inactive);
+      if (inactive || !this.view.hasFocus) return;
       this.timer = window.setInterval(() => dom.classList.toggle("cm-blinkOff"), BLINK_MS);
     }
     destroy() {
+      window.removeEventListener('orb:window-focus', this.windowFocus);
       clearInterval(this.timer);
       this.view.dom.classList.remove("cm-blinkOff");
     }
