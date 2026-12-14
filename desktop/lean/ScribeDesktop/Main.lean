@@ -1108,7 +1108,9 @@ def runSelfTest : IO UInt32 := do
   let collapsed := clickHit (rowDisclosureHitBase + folder.widgetId)
   unless !selected.ui.webFocused && (input selected (.key 97 0 .pressed)).pendingWeb.length == selected.pendingWeb.length &&
       (input selected (.key 0xffbf 0 .pressed)).ui.inlineRename.isSome &&
-      (input selected (.key 0xffff 0 .pressed)).pendingBg.length == 1 &&
+      (match (input selected (.key 0xffff 0 .pressed)).pendingWeb.getLast? with
+       | some (.execJs js) => js.contains "__SCRIBE_DELETE_PATHS__" && js.contains row.id
+       | _ => false) &&
       (input selected (.key 0x78 2 .pressed)).ui.selection.isCut row.id &&
       !collapsed.ui.expandedFolders.contains folder.id do
     IO.eprintln "FAIL: sidebar disclosure or selected note keyboard ownership"
