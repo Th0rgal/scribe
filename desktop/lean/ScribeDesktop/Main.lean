@@ -354,8 +354,9 @@ structure LiveApp where
   pendingBg : List BgCommand := []
   pendingWeb : List WebCommand := []
   modsHeld : UInt32 := 0
-  pointerLogX : Int := 0
-  pointerLogY : Int := 0
+  pointerSub : Option (Int × Int) := none
+  grab : Option PointerGrab := none
+  windowActive : Bool := true
   lastEventMs : Nat := 0
   lastRowClickId : String := ""
   lastRowClickMs : Nat := 0
@@ -377,15 +378,24 @@ private def refreshCaches (a : LiveApp) : LiveApp :=
     cachedRows := buildSidebarRows a.ui
     cachedPalette := Ui.buildScribePaletteItems a.ui }
 
+private def LiveApp.pointerLogX (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).1 / subPerPx
+private def LiveApp.pointerLogY (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).2 / subPerPx
+
+private def LiveApp.stageGrab (a : LiveApp) : Bool := a.grab.any (·.owner == .stage)
+
 private def cssCursorToWaylandShape (css : String) : UInt32 :=
   match css with
   | "pointer" => 4
-  | "text" | "vertical-text" => 9
-  | "ew-resize" | "col-resize" => 26
-  | "ns-resize" | "row-resize" => 29
-  | "grab" => 12
-  | "grabbing" | "move" => 13
-  | "not-allowed" => 11
+  | "text" => 9
+  | "vertical-text" => 10
+  | "ew-resize" => 26
+  | "col-resize" => 30
+  | "ns-resize" => 27
+  | "row-resize" => 31
+  | "grab" => 16
+  | "grabbing" => 17
+  | "move" => 13
+  | "not-allowed" => 15
   | _ => 1
 
 private def nextHeldMods (mods : UInt32) (sym : UInt32) (state : KeyState) : UInt32 :=
@@ -511,6 +521,25 @@ private def currentViewportLogical (rt : Runtime.RuntimeState LiveApp) : Int × 
   let (bw, bh) := rt.wayland.deviceBufferSize
   (max 360 (((bw * 120) / sc : Nat) : Int), max 240 (((bh * 120) / sc : Nat) : Int))
 
+private def cancelGesture (a : LiveApp) : LiveApp :=
+  let st := a.ui
+  let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
+  let layout := { st.shellLayout with resizingDivider := false }
+  let ui := { st with hoveredHitId := none, sidebarScroll := sp, shellLayout := layout }
+  { a with grab := none, webCursorShape := 1, ui }
+
+private def stageMove (a : LiveApp) (sc sb : Nat) (x y : Int) : LiveApp :=
+  let (wx, wy) := webStagePointDev sc sb x y
+  enqueueWebInput a (.pointerMove (Int32.ofInt wx) (Int32.ofInt wy) (wpeMods a.modsHeld))
+
+private def replayHover (a : LiveApp) (sc sb : Nat) : LiveApp := Id.run do
+  let some (x, y) := a.pointerSub | return a
+  let st := a.ui
+  if !a.windowActive || a.grab.isSome || st.kitContextMenu.isSome || st.kitPalette.isOpen ||
+      st.inlineRename.isSome || st.shellLayout.nearDivider a.pointerLogX ||
+      a.pointerLogX < (st.shellLayout.effectiveSidebarWidthPx : Int) then return a
+  return stageMove a sc sb x y
+
 private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
     LiveApp × Damage :=
   let vp := rt.viewportDeviceRect
@@ -532,42 +561,58 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     ({ a with modsHeld := mods }, none)
 
   | .windowFocus f =>
-    let a1 := enqueueWebInput { a with modsHeld := if f then a.modsHeld else 0 } (.focus f)
-    (a1, some vp)
+    let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none }
+    let a1 := enqueueWebInput { a0 with windowActive := f } (.focus f)
+    (replayHover a1 sc sbDevW, some vp)
 
   | .resize _ _ | .scale _ =>
     (a, some vp)
 
   | .pointerLeave =>
-    (refreshCaches { a with ui := { st with hoveredHitId := none } }, some vp)
+    -- Wayland continues motion outside the window under its implicit grab. A real
+    -- leave ends that grab (e.g. a popup took it); don't leave DOM buttons held.
+    let a0 := cancelGesture { a with pointerSub := none }
+    let a1 := if a.stageGrab && a.windowActive then
+        enqueueWebInput (enqueueWebInput a0 (.focus false)) (.focus true)
+      else enqueueWebInput a0 (.scroll 0 0 0 5)
+    (a1, some vp)
 
   | .pointerMove x y =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
     let hov := hitTest rt.hitRegions x y
-    let a0 := { a with pointerLogX := lx, pointerLogY := ly }
-    if let some cm := st.kitContextMenu then
+    let a0 := { a with pointerSub := some (x, y) }
+    if a.stageGrab then (stageMove a0 sc sbDevW x y, none)
+    else if let some cm := st.kitContextMenu then
       let cm' := ContextMenu.onPointerMove cm vw vh lx ly
       (refreshCaches { a0 with ui := { st with kitContextMenu := some cm', hoveredHitId := hov } }, some vp)
     else if st.shellLayout.resizingDivider then
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       (refreshCaches { a0 with ui := { st with shellLayout := sh', hoveredHitId := hov } },
        if changed then some vp else none)
-    else if st.kitPalette.isOpen || lx < sbLogW || st.shellLayout.nearDivider lx then
+    else if a.grab.isSome || modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx then
       let dmg : Damage := if hov != st.hoveredHitId then some vp else none
-      ({ a0 with ui := { st with hoveredHitId := hov } }, dmg)
+      let a1 := { a0 with ui := { st with hoveredHitId := hov } }
+      let crossed := a.pointerLogX >= sbLogW && lx < sbLogW
+      (if crossed then enqueueWebInput a1 (.scroll 0 0 0 5) else a1, dmg)
     else
-      let (wx, wy) := webStagePointDev sc sbDevW x y
-      let a1 := enqueueWebInput { a0 with ui := { st with hoveredHitId := none } }
-                  (.pointerMove (Int32.ofInt wx) (Int32.ofInt wy) (wpeMods a0.modsHeld))
+      let a1 := stageMove { a0 with ui := { st with hoveredHitId := none } } sc sbDevW x y
       (a1, if st.hoveredHitId.isSome then some vp else none)
 
   | .pointerButton x y btn down =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
-    let a0 := { a with pointerLogX := lx, pointerLogY := ly }
+    let native := modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx
+    let (target, grab) := routeButton a.grab (if native then .native else .stage) btn down
+    let a0 := { a with pointerSub := some (x, y), grab }
+    if target.isNone then (a0, none)
+    else if target == some .stage then
+      let (wx, wy) := webStagePointDev sc sbDevW x y
+      let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
+      let a1 := { a0 with ui := { st with webFocused := true } }
+      (enqueueWebInput a1 (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn down (wpeMods a0.modsHeld)), none)
     -- 1. Open Context Menu
-    if let some cm := st.kitContextMenu then
+    else if let some cm := st.kitContextMenu then
       if down then
         let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
         let aNext := refreshCaches { a0 with ui := { st with kitContextMenu := nextMenu? } }
@@ -697,12 +742,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
           else (a0, none)
         | none => (a0, none)
       else (a0, none)
-    -- 6. Pointer inside WPE Editorial Stage (`lx >= sbLogW`)
-    else
-      let (wx, wy) := webStagePointDev sc sbDevW x y
-      let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
-      let a1 := { a0 with ui := { st with webFocused := true } }
-      (enqueueWebInput a1 (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn down (wpeMods a0.modsHeld)), none)
+    else (replayHover a0 sc sbDevW, none)
 
   | .activate _ =>
     (a, none)
@@ -942,6 +982,36 @@ def runSelfTest : IO UInt32 := do
   if forwardTextAsImeCommit "a" || !forwardTextAsImeCommit "é" then
     IO.eprintln "FAIL: ASCII text must not be re-sent as imeCommit (doubled characters)"
     return 1
+
+  -- Replay the reducer, including motion over the native divider and an orphaned release.
+  let input := fun (app : LiveApp) ev => (handleEvent { app } app ev).1
+  let down := input {} (.pointerButton (500*64) 640 0x110 true)
+  let drag := input down (.pointerMove 64 640)
+  let up := input drag (.pointerButton 64 640 0x110 false)
+  let lost := input drag (.windowFocus false)
+  let orphan := input lost (.pointerButton (500*64) 640 0x110 false)
+  unless drag.stageGrab && up.grab.isNone && lost.grab.isNone &&
+      orphan.pendingWeb.length == lost.pendingWeb.length &&
+      (match up.pendingWeb with
+       | [.sendInput (.pointerButton _ _ 1 true _), .sendInput (.pointerMove 0 10 _),
+          .sendInput (.pointerButton 0 10 1 false _)] => true
+       | _ => false) do
+    IO.eprintln "FAIL: stage drag across sidebar or stale release after focus loss"
+    return 1
+  let divider := input {} (.pointerButton (220*64) 640 0x110 true)
+  let resized := input (input divider (.pointerMove (300*64) 640)) (.pointerButton (300*64) 640 0x110 false)
+  unless divider.ui.shellLayout.resizingDivider && !resized.ui.shellLayout.resizingDivider &&
+      resized.pendingWeb.isEmpty && resized.grab.isNone do
+    IO.eprintln "FAIL: native divider drag leaked into WebKit"
+    return 1
+  for sc in [120, 150, 180, 192, 210, 240] do
+    let sb := 221 * sc / 120
+    for x in [221*64, 340*64+1, 702*64+31, 1300*64+63] do
+      let (wx, wy) := webStagePointDev sc sb x x
+      let residual := x * (sc : Int) - (wx + sb) * 7680
+      unless wx + sb == wy && residual >= 0 && residual < 7680 do
+        IO.eprintln s!"FAIL: stage transform at scale120={sc}, x={x}"
+        return 1
 
   -- 4. Verify `LeanUI.WebView` IPC / fallback contract
   WebView.selfTest
@@ -1289,7 +1359,7 @@ def main (args : List String) : IO UInt32 := do
           let desiredSize := (stageDev, max 1 bh, sc)
           if desiredSize != app.lastStageDevSize then
             WebView.resize app.wv stageDev.toUInt32 (max 1 bh).toUInt32 sc.toUInt32
-            app := { app with lastStageDevSize := desiredSize }
+            app := replayHover { app with lastStageDevSize := desiredSize } sc sbDev
             dirty := true
 
           -- 2. Flush queued WebView commands (`execJS`, `sendInput`, `resize`)
@@ -1434,6 +1504,7 @@ def main (args : List String) : IO UInt32 := do
                (ContextMenu.hitPrimaryAt cm vw vh a.pointerLogX a.pointerLogY).isSome then some 4 else some 1
           else if a.ui.kitPalette.isOpen then
             if a.ui.hoveredHitId.any (fun h => h >= paletteRowHitBase) then some 4 else some 1
+          else if a.stageGrab then some a.webCursorShape
           else if let some c := a.ui.shellLayout.cursorOverride a.pointerLogX then
             some c
           else if a.pointerLogX < (a.ui.shellLayout.effectiveSidebarWidthPx : Int) then
