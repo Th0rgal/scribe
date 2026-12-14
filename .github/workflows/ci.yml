@@ -152,10 +152,11 @@ jobs:
           [ "$(id -u)" -ne 0 ] && SUDO="sudo"
           $SUDO apt-get update
           $SUDO apt-get install -y --no-install-recommends \
-            pkg-config clang lld \
+            jq pkg-config clang lld \
             libwayland-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             fonts-ibm-plex fonts-dejavu-core
-          LEAN_UI_REV="a51a8b7bc635ab4f5a3a163dbc6cf30b7d50c7fa"
+          LEAN_UI_REV=$(jq -er '.nodes[.nodes.root.inputs["lean-ui"]].locked.rev' flake.lock)
+          [[ "$LEAN_UI_REV" =~ ^[0-9a-f]{40}$ ]] || exit 1
           mkdir -p desktop/lean/.lake/packages
           rm -rf desktop/lean/.lake/packages/lean-ui
           git init -q desktop/lean/.lake/packages/lean-ui
