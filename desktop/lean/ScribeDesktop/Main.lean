@@ -347,6 +347,7 @@ structure LiveApp where
   focusSidebar : Option Bool := none
   webCursorShape : UInt32 := 1
   webImeCaret : Option Rect := none
+  nativeImeField : Option Rect := none
   webImeSession : Nat := 0
   lastStageDevSize : Nat × Nat × Nat := (0, 0, 120)
   cachedRows : Array SidebarRow := #[]
@@ -354,8 +355,12 @@ structure LiveApp where
   pendingBg : List BgCommand := []
   pendingWeb : List WebCommand := []
   modsHeld : UInt32 := 0
-  pointerLogX : Int := 0
-  pointerLogY : Int := 0
+  committedSyms : List UInt32 := []
+  pointerSub : Option (Int × Int) := none
+  grab : Option PointerGrab := none
+  windowActive : Bool := true
+  scrollOwner : Option PointerOwner := none
+  scrollRemainder : Int × Int := (0, 0)
   lastEventMs : Nat := 0
   lastRowClickId : String := ""
   lastRowClickMs : Nat := 0
@@ -377,15 +382,24 @@ private def refreshCaches (a : LiveApp) : LiveApp :=
     cachedRows := buildSidebarRows a.ui
     cachedPalette := Ui.buildScribePaletteItems a.ui }
 
+private def LiveApp.pointerLogX (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).1 / subPerPx
+private def LiveApp.pointerLogY (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).2 / subPerPx
+
+private def LiveApp.stageGrab (a : LiveApp) : Bool := a.grab.any (·.owner == .stage)
+
 private def cssCursorToWaylandShape (css : String) : UInt32 :=
   match css with
   | "pointer" => 4
-  | "text" | "vertical-text" => 9
-  | "ew-resize" | "col-resize" => 26
-  | "ns-resize" | "row-resize" => 29
-  | "grab" => 12
-  | "grabbing" | "move" => 13
-  | "not-allowed" => 11
+  | "text" => 9
+  | "vertical-text" => 10
+  | "ew-resize" => 26
+  | "col-resize" => 30
+  | "ns-resize" => 27
+  | "row-resize" => 31
+  | "grab" => 16
+  | "grabbing" => 17
+  | "move" => 13
+  | "not-allowed" => 15
   | _ => 1
 
 private def nextHeldMods (mods : UInt32) (sym : UInt32) (state : KeyState) : UInt32 :=
@@ -402,6 +416,9 @@ private def nextHeldMods (mods : UInt32) (sym : UInt32) (state : KeyState) : UIn
 private def enqueueJs (a : LiveApp) (js : String) : LiveApp :=
   { a with pendingWeb := a.pendingWeb ++ [.execJs js] }
 
+private def focusWebCommand (a : LiveApp) (js : String) : LiveApp :=
+  enqueueJs { a with ui := { a.ui with webFocused := true } } js
+
 private def enqueueWebInput (a : LiveApp) (ev : WebView.InputEvent) : LiveApp :=
   { a with pendingWeb := a.pendingWeb ++ [.sendInput ev] }
 
@@ -410,7 +427,8 @@ private def enqueueBg (a : LiveApp) (c : BgCommand) : LiveApp :=
 
 private def syncThemeToWeb (a : LiveApp) : LiveApp :=
   let tStr := if a.ui.theme.isDark then "dark" else "light"
-  enqueueJs a s!"window.__SCRIBE_SET_THEME__ && window.__SCRIBE_SET_THEME__(\"{tStr}\");"
+  let cmd := WebCommand.execJs s!"window.__SCRIBE_SET_THEME__ && window.__SCRIBE_SET_THEME__(\"{tStr}\");"
+  { a with pendingWeb := a.pendingWeb ++ [cmd] }
 
 private def openNodeInWeb (a : LiveApp) (relPath : String) : LiveApp :=
   let kindStr :=
@@ -445,15 +463,15 @@ private def executePaletteChoice (a0 : LiveApp) (it : PaletteItem) : LiveApp :=
     let s1 := reduce a.ui (.selectTreeItem rel false false)
     openNodeInWeb (refreshCaches { a with ui := s1 }) rel
   else if it.id == "cmd:newNote" then
-    enqueueJs a s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral a.ui.activeFolder});"
+    focusWebCommand a s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral a.ui.activeFolder});"
   else if it.id == "cmd:newRecording" then
-    enqueueJs a s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral a.ui.activeFolder});"
+    focusWebCommand a s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral a.ui.activeFolder});"
   else if it.id == "cmd:newFolder" then
     refreshCaches { a with ui := reduce a.ui (.startInlineNewFolder a.ui.activeFolder) }
   else if it.id == "cmd:toggleMode" then
-    enqueueJs a "window.__SCRIBE_TOGGLE_MODE__ && window.__SCRIBE_TOGGLE_MODE__();"
+    focusWebCommand a "window.__SCRIBE_TOGGLE_MODE__ && window.__SCRIBE_TOGGLE_MODE__();"
   else if it.id == "cmd:toggleCopilot" then
-    enqueueJs a "window.__SCRIBE_TOGGLE_COPILOT__ && window.__SCRIBE_TOGGLE_COPILOT__();"
+    focusWebCommand a "window.__SCRIBE_TOGGLE_COPILOT__ && window.__SCRIBE_TOGGLE_COPILOT__();"
   else if it.id == "cmd:sync" then
     enqueueBg (refreshCaches { a with ui := { a.ui with syncBusy := true, syncStatusText := "Syncing Hindsight…" } }) .triggerSync
   else if it.id == "cmd:toggleTheme" then
@@ -511,7 +529,49 @@ private def currentViewportLogical (rt : Runtime.RuntimeState LiveApp) : Int × 
   let (bw, bh) := rt.wayland.deviceBufferSize
   (max 360 (((bw * 120) / sc : Nat) : Int), max 240 (((bh * 120) / sc : Nat) : Int))
 
-private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
+private def cancelGesture (a : LiveApp) : LiveApp :=
+  let st := a.ui
+  let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
+  let layout := { st.shellLayout with resizingDivider := false }
+  let ui := { st with hoveredHitId := none, sidebarScroll := sp, shellLayout := layout }
+  { a with grab := none, scrollOwner := none, scrollRemainder := (0, 0), webCursorShape := 1, ui }
+
+/-- WPE flags: SUBPX = 1, FINGER = 2, STOP = 4. Preserve fractions of a
+    Wayland subpixel across samples, with symmetric rounding on direction changes. -/
+private def webScroll (a : LiveApp) (dx dy : Int) (finger : Bool) : LiveApp :=
+  let gain : Int := if finger then 53 else 112
+  let (rx, ry) := a.scrollRemainder
+  let x := dx * gain + rx
+  let y := dy * gain + ry
+  let next := { a with scrollOwner := some .stage, scrollRemainder := (x.tmod 32, y.tmod 32) }
+  enqueueWebInput next (.scroll (Int32.ofInt (x.tdiv 32)) (Int32.ofInt (y.tdiv 32))
+    (wpeMods a.modsHeld) (if finger then 3 else 1))
+
+private def stageMove (a : LiveApp) (sc sb : Nat) (x y : Int) : LiveApp :=
+  let (wx, wy) := webStagePointDev sc sb x y
+  enqueueWebInput a (.pointerMove (Int32.ofInt wx) (Int32.ofInt wy) (wpeMods a.modsHeld))
+
+private def replayHover (a : LiveApp) (sc sb : Nat) : LiveApp := Id.run do
+  let some (x, y) := a.pointerSub | return a
+  let st := a.ui
+  if !a.windowActive || a.grab.isSome || st.kitContextMenu.isSome || st.kitPalette.isOpen ||
+      st.inlineRename.isSome || st.shellLayout.nearDivider a.pointerLogX ||
+      a.pointerLogX < (st.shellLayout.effectiveSidebarWidthPx : Int) then return a
+  return stageMove a sc sb x y
+
+/-- Wayland counts bytes; the native controls store Unicode scalar offsets. Never
+    split a scalar if an IME supplied an incomplete byte range. -/
+private def dropImeBytes (chars : List Char) (bytes : Nat) : List Char :=
+  match chars with
+  | [] => []
+  | c :: rest => if c.utf8Size > bytes then chars else dropImeBytes rest (bytes - c.utf8Size)
+
+private def imeDelete (text : String) (cursor before after : Nat) : String × Nat :=
+  let chars := text.toList
+  let left := dropImeBytes (chars.take cursor).reverse before
+  (String.ofList (left.reverse ++ dropImeBytes (chars.drop cursor) after), left.length)
+
+private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
     LiveApp × Damage :=
   let vp := rt.viewportDeviceRect
   let st := a.ui
@@ -532,42 +592,58 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     ({ a with modsHeld := mods }, none)
 
   | .windowFocus f =>
-    let a1 := enqueueWebInput { a with modsHeld := if f then a.modsHeld else 0 } (.focus f)
-    (a1, some vp)
+    let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none, committedSyms := [] }
+    let a1 := { a0 with windowActive := f }
+    (replayHover a1 sc sbDevW, some vp)
 
   | .resize _ _ | .scale _ =>
     (a, some vp)
 
   | .pointerLeave =>
-    (refreshCaches { a with ui := { st with hoveredHitId := none } }, some vp)
+    -- Wayland continues motion outside the window under its implicit grab. A real
+    -- leave ends that grab (e.g. a popup took it); don't leave DOM buttons held.
+    let a0 := cancelGesture { a with pointerSub := none }
+    let a1 := if a.stageGrab && a.windowActive then
+        enqueueWebInput (enqueueWebInput a0 (.focus false)) (.focus true)
+      else enqueueWebInput a0 (.scroll 0 0 0 5)
+    (a1, some vp)
 
   | .pointerMove x y =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
     let hov := hitTest rt.hitRegions x y
-    let a0 := { a with pointerLogX := lx, pointerLogY := ly }
-    if let some cm := st.kitContextMenu then
+    let a0 := { a with pointerSub := some (x, y) }
+    if a.stageGrab then (stageMove a0 sc sbDevW x y, none)
+    else if let some cm := st.kitContextMenu then
       let cm' := ContextMenu.onPointerMove cm vw vh lx ly
       (refreshCaches { a0 with ui := { st with kitContextMenu := some cm', hoveredHitId := hov } }, some vp)
     else if st.shellLayout.resizingDivider then
       let (sh', changed) := st.shellLayout.onDividerDrag lx
       (refreshCaches { a0 with ui := { st with shellLayout := sh', hoveredHitId := hov } },
        if changed then some vp else none)
-    else if st.kitPalette.isOpen || lx < sbLogW || st.shellLayout.nearDivider lx then
+    else if a.grab.isSome || modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx then
       let dmg : Damage := if hov != st.hoveredHitId then some vp else none
-      ({ a0 with ui := { st with hoveredHitId := hov } }, dmg)
+      let a1 := { a0 with ui := { st with hoveredHitId := hov } }
+      let crossed := a.pointerLogX >= sbLogW && lx < sbLogW
+      (if crossed then stageMove (enqueueWebInput a1 (.scroll 0 0 0 5)) sc sbDevW x y else a1, dmg)
     else
-      let (wx, wy) := webStagePointDev sc sbDevW x y
-      let a1 := enqueueWebInput { a0 with ui := { st with hoveredHitId := none } }
-                  (.pointerMove (Int32.ofInt wx) (Int32.ofInt wy) (wpeMods a0.modsHeld))
+      let a1 := stageMove { a0 with ui := { st with hoveredHitId := none } } sc sbDevW x y
       (a1, if st.hoveredHitId.isSome then some vp else none)
 
   | .pointerButton x y btn down =>
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
-    let a0 := { a with pointerLogX := lx, pointerLogY := ly }
+    let native := modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx
+    let (target, grab) := routeButton a.grab (if native then .native else .stage) btn down
+    let a0 := { a with pointerSub := some (x, y), grab }
+    if target.isNone then (a0, none)
+    else if target == some .stage then
+      let (wx, wy) := webStagePointDev sc sbDevW x y
+      let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
+      let a1 := { a0 with ui := { st with webFocused := true } }
+      (enqueueWebInput a1 (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn down (wpeMods a0.modsHeld)), none)
     -- 1. Open Context Menu
-    if let some cm := st.kitContextMenu then
+    else if let some cm := st.kitContextMenu then
       if down then
         let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
         let aNext := refreshCaches { a0 with ui := { st with kitContextMenu := nextMenu? } }
@@ -633,14 +709,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
           if hid == topbarToggleHitId then
             (refreshCaches { a0 with ui := reduce st .toggleSidebar }, some vp)
           else if hid == topbarBackHitId then
-            (enqueueJs a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(-1);", some vp)
+            (focusWebCommand a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(-1);", some vp)
           else if hid == topbarForwardHitId then
-            (enqueueJs a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(1);", some vp)
+            (focusWebCommand a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(1);", some vp)
           else if hid == topbarSearchHitId then
             (refreshCaches { a0 with ui := reduce st .openPalette }, some vp)
           else if hid == topbarNewHitId then
-            (enqueueJs a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
-          else if hid >= rowPlusHitBase + sidebarRowHitBase then
+            (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
+          else if hid >= rowPlusHitBase + sidebarRowHitBase && hid < rowDisclosureHitBase + sidebarRowHitBase then
             let rIdx := hid - (rowPlusHitBase + sidebarRowHitBase)
             match a0.cachedRows[rIdx]? with
             | some row =>
@@ -664,11 +740,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
             match a0.cachedRows[rIdx]? with
             | some row =>
               if row.id == rowIdNewNote then
-                (enqueueJs a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
+                (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
               else if row.id == rowIdNewRecording then
-                (enqueueJs a0 s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral st.activeFolder});", some vp)
+                (focusWebCommand a0 s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral st.activeFolder});", some vp)
               else if row.id == rowIdPhoneLive then
-                (enqueueJs a0 "window.__SCRIBE_OPEN_PHONE_LIVE__ && window.__SCRIBE_OPEN_PHONE_LIVE__();", some vp)
+                (focusWebCommand a0 "window.__SCRIBE_OPEN_PHONE_LIVE__ && window.__SCRIBE_OPEN_PHONE_LIVE__();", some vp)
               else if row.id == rowIdSectionNotes then
                 (refreshCaches { a0 with ui := { st with activeFolder := "" } }, some vp)
               else if row.id == rowIdFooterSync then
@@ -697,37 +773,36 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
           else (a0, none)
         | none => (a0, none)
       else (a0, none)
-    -- 6. Pointer inside WPE Editorial Stage (`lx >= sbLogW`)
-    else
-      let (wx, wy) := webStagePointDev sc sbDevW x y
-      let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
-      let a1 := { a0 with ui := { st with webFocused := true } }
-      (enqueueWebInput a1 (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn down (wpeMods a0.modsHeld)), none)
+    else (replayHover a0 sc sbDevW, none)
 
   | .activate _ =>
     (a, none)
 
   | .scroll x _ dx dy =>
     let lx : Int := x / (subPerPx : Int)
-    if modalOpen then (a, none)
-    else if lx < sbLogW then
+    let finger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
+    if modalOpen || st.shellLayout.resizingDivider then (a, none)
+    else if lx < sbLogW && !a.stageGrab then
       let contentRowsH := a.cachedRows.size * 32 + 24
       let viewRowsH := max 120 (vh.toNat - 75)
       let limit := contentRowsH - min contentRowsH viewRowsH
       let sp0 := { st.sidebarScroll with limitPx := limit }
-      let sp1 := sp0.applyScrollDelta dy a.lastEventMs true
-      (refreshCaches { a with ui := { st with sidebarScroll := sp1 } }, some vp)
+      let sp1 := sp0.applyScrollDelta dy a.lastEventMs finger
+      let a0 := if a.scrollOwner == some .stage then enqueueWebInput a (.scroll 0 0 0 5) else a
+      ({ a0 with ui := { st with sidebarScroll := sp1 }, scrollOwner := some .native, scrollRemainder := (0, 0) }, some vp)
     else
-      -- Forward sub-pixel scroll delta to WPE WebKit editorial canvas
-      let dxPx : Int32 := Int32.ofInt ((dx * 165) / 6400)
-      let dyPx : Int32 := Int32.ofInt ((dy * 165) / 6400)
-      (enqueueWebInput a (.scroll dxPx dyPx (wpeMods a.modsHeld) 0), none)
+      let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
+      (webScroll { a with ui := { st with sidebarScroll := sp } } dx dy finger, none)
 
   | .scrollStop isFinger =>
-    if !modalOpen && a.pointerLogX < sbLogW then
-      let sp1 := st.sidebarScroll.onScrollStop isFinger a.lastEventMs
-      ({ a with ui := { st with sidebarScroll := sp1 } }, if sp1.coasting then some vp else none)
-    else (a, none)
+    -- A hold is an unconditional brake, even if the pointer has crossed surfaces.
+    let lift := isFinger && !modalOpen
+    let sp := st.sidebarScroll.onScrollStop (lift && a.scrollOwner == some .native) a.lastEventMs
+    let a0 := { a with ui := { st with sidebarScroll := sp }, scrollOwner := none, scrollRemainder := (0, 0) }
+    let a1 := if !lift || a.scrollOwner == some .stage then
+        enqueueWebInput a0 (.scroll 0 0 (wpeMods a.modsHeld) (if lift then 7 else 5))
+      else a0
+    (a1, if sp.coasting then some vp else none)
 
   | .scrollTo _ off =>
     ({ a with ui := { st with sidebarScroll := { st.sidebarScroll with offsetPx := off / 64 } } }, some vp)
@@ -738,8 +813,13 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     else if st.kitPalette.isOpen then
       (refreshCaches { a with ui := { st with kitPalette := st.kitPalette.insertText utf8 } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome && forwardTextAsImeCommit utf8 then
-      -- Plain ASCII already reaches WebKit through the keysym path; only forward composed text.
-      (enqueueWebInput a (.imeCommit 0 0 utf8), none)
+      -- XKB emits key + text together. Replace only the immediately paired key
+      -- before the queue is flushed; sending both inserts the character twice.
+      let a0 := match a.pendingWeb.reverse with
+        | .sendInput (.keysym sym true _) :: rest =>
+          { a with pendingWeb := rest.reverse, committedSyms := sym :: a.committedSyms.erase sym }
+        | _ => a
+      (enqueueWebInput a0 (.imeCommit 0 0 utf8), none)
     else (a, none)
 
   | .preedit utf8 cb ce =>
@@ -753,11 +833,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
 
   | .imeBatch delBefore delAfter commit pre cb ce =>
     if let some ir := st.inlineRename then
-      let ir1 := if commit.isEmpty then ir else ir.insertText commit
+      let (text, cursor) := imeDelete ir.text ir.cursor delBefore delAfter
+      let ir1 := ({ ir with text, cursor } : InlineRenameState).insertText commit
       let ir2 := ir1.setPreedit pre
       (refreshCaches { a with ui := { st with inlineRename := some ir2 } }, some vp)
     else if st.kitPalette.isOpen then
-      let p1 := if commit.isEmpty then st.kitPalette else st.kitPalette.insertText commit
+      let p := st.kitPalette
+      let (query, _) := imeDelete p.query p.query.length delBefore delAfter
+      let p1 := ({ p with query } : PaletteState).insertText commit
       let p2 := p1.setPreedit pre
       (refreshCaches { a with ui := { st with kitPalette := p2 } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome then
@@ -772,7 +855,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     let effMods := if mods != 0 then mods else nextHeldMods a.modsHeld sym state
     let a0 := { a with modsHeld := nextHeldMods effMods sym state }
     if state == .released then
-      if st.webFocused && !modalOpen then
+      if a0.committedSyms.contains sym then
+        ({ a0 with committedSyms := a0.committedSyms.erase sym }, none)
+      else if st.webFocused && !modalOpen then
         (enqueueWebInput a0 (.keysym sym false (wpeMods effMods)), none)
       else (a0, none)
     else
@@ -821,11 +906,29 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       else if !st.webFocused && (sym == 0xffff || (primary && sym == 0xff08)) && !st.selection.selected.isEmpty then
         let targets := st.selection.selected
         (enqueueBg (refreshCaches { a0 with ui := reduce st .clearSelection }) (.deletePaths targets), some vp)
-      -- 5. Forward to WPE editorial canvas (`Cmd+N`, `Cmd+/`, `Cmd+K` Copilot, typing in Markdown editor)
+      -- A native selection must not send typing, arrows or undo to the previous note.
+      -- Only application shortcuts may transfer keyboard ownership to the web UI.
+      else if !st.webFocused && !(primary && ([0x2f, 0x6b, 0x66, 0x6e, 0x72, 0x69] : List UInt32).contains lower) &&
+          !(primary && shift && lower == 0x64) then (a0, none)
       else
         (enqueueWebInput { a0 with ui := { st with webFocused := true } } (.keysym sym true (wpeMods effMods)), none)
 
   | _ => (a, none)
+
+private def ownsWebFocus (a : LiveApp) : Bool :=
+  a.windowActive && a.ui.webFocused && !a.ui.kitPalette.isOpen &&
+    a.ui.inlineRename.isNone && a.ui.kitContextMenu.isNone
+
+/-- Keep the WPE view and keyboard routing in sync. Focus must precede the
+    click or shortcut that transfers ownership, even in a batched event pump. -/
+private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
+    LiveApp × Damage :=
+  let (next, dmg) := routeEvent rt a ev
+  if ownsWebFocus a == ownsWebFocus next then (next, dmg)
+  else if ownsWebFocus next then
+    let cmds := a.pendingWeb ++ [.sendInput (.focus true)] ++ next.pendingWeb.drop a.pendingWeb.length
+    ({ next with pendingWeb := cmds }, dmg)
+  else (enqueueWebInput next (.focus false), dmg)
 
 private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
   match LeanUI.Json.parse raw with
@@ -941,6 +1044,85 @@ def runSelfTest : IO UInt32 := do
     return 1
   if forwardTextAsImeCommit "a" || !forwardTextAsImeCommit "é" then
     IO.eprintln "FAIL: ASCII text must not be re-sent as imeCommit (doubled characters)"
+    return 1
+
+  -- Replay the reducer, including motion over the native divider and an orphaned release.
+  let input := fun (app : LiveApp) ev => (handleEvent { app } app ev).1
+  let down := input { ui := { webFocused := true } } (.pointerButton (500*64) 640 0x110 true)
+  let drag := input down (.pointerMove 64 640)
+  let up := input drag (.pointerButton 64 640 0x110 false)
+  let lost := input drag (.windowFocus false)
+  let orphan := input lost (.pointerButton (500*64) 640 0x110 false)
+  unless drag.stageGrab && up.grab.isNone && lost.grab.isNone &&
+      orphan.pendingWeb.length == lost.pendingWeb.length &&
+      (match up.pendingWeb with
+       | [.sendInput (.pointerButton _ _ 1 true _), .sendInput (.pointerMove (-219) 10 _),
+          .sendInput (.pointerButton (-219) 10 1 false _)] => true
+       | _ => false) do
+    IO.eprintln "FAIL: stage drag across sidebar or stale release after focus loss"
+    return 1
+  let divider := input {} (.pointerButton (220*64) 640 0x110 true)
+  let resized := input (input divider (.pointerMove (300*64) 640)) (.pointerButton (300*64) 640 0x110 false)
+  unless divider.ui.shellLayout.resizingDivider && !resized.ui.shellLayout.resizingDivider &&
+      resized.pendingWeb.isEmpty && resized.grab.isNone do
+    IO.eprintln "FAIL: native divider drag leaked into WebKit"
+    return 1
+  for sc in [120, 150, 180, 192, 210, 240] do
+    let sb := 221 * sc / 120
+    for x in [221*64, 340*64+1, 702*64+31, 1300*64+63] do
+      let (wx, wy) := webStagePointDev sc sb x x
+      let residual := x * (sc : Int) - (wx + sb) * 7680
+      unless wx + sb == wy && residual.natAbs <= 3840 do
+        IO.eprintln s!"FAIL: stage transform at scale120={sc}, x={x}"
+        return 1
+
+  let editing : LiveApp := { ui := { webFocused := true }, webImeCaret := some ⟨7, 9, 2, 20⟩ }
+  let accent := input (input (input editing (.key 0xe9 0 .pressed)) (.text "é")) (.key 0xe9 0 .released)
+  let ascii := input (input editing (.key 97 0 .pressed)) (.text "a")
+  let composed := input editing (.imeBatch 0 0 "'" "" 0 0)
+  unless (match accent.pendingWeb, ascii.pendingWeb, composed.pendingWeb with
+    | [.sendInput (.imeCommit 0 0 "é")], [.sendInput (.keysym 97 true _)],
+      [.sendInput (.imeCommit 0 0 "'") , .sendInput (.imePreedit "" 0 0)] => true
+    | _, _, _ => false) do
+    IO.eprintln "FAIL: duplicate layout keysym or missing composed ASCII"
+    return 1
+  let palette := input editing (.key 0x66 9 .pressed)
+  let dismissed := input palette (.key 0xff1b 0 .pressed)
+  unless (match dismissed.pendingWeb with
+    | [.sendInput (.focus false), .sendInput (.focus true)] => true
+    | _ => false) do
+    IO.eprintln "FAIL: palette did not return WPE focus"
+    return 1
+  let sidebar := refreshCaches { editing with ui := { st0 with webFocused := true } }
+  let clickHit := fun hid => (handleEvent { app := sidebar, hitRegions := [(hid, ⟨0, 0, 6400, 6400⟩)] }
+    sidebar (.pointerButton 640 640 0x110 true)).1
+  let some row := rows.find? (·.id == st0.activePath) | return 1
+  let selected := clickHit row.widgetId
+  let some folder := rows.find? (·.id == "Research") | return 1
+  let collapsed := clickHit (rowDisclosureHitBase + folder.widgetId)
+  unless !selected.ui.webFocused && (input selected (.key 97 0 .pressed)).pendingWeb.length == selected.pendingWeb.length &&
+      (input selected (.key 0xffbf 0 .pressed)).ui.inlineRename.isSome &&
+      (input selected (.key 0xffff 0 .pressed)).pendingBg.length == 1 &&
+      (input selected (.key 0x78 2 .pressed)).ui.selection.isCut row.id &&
+      !collapsed.ui.expandedFolders.contains folder.id do
+    IO.eprintln "FAIL: sidebar disclosure or selected note keyboard ownership"
+    return 1
+  let native := input {} (.key 97 0 .pressed)
+  let shortcut := input {} (.key 0x6b 8 .pressed)
+  unless native.pendingWeb.isEmpty && !native.ui.webFocused && shortcut.ui.webFocused &&
+      imeDelete "aé東京" 2 2 3 == ("a京", 1) && imeDelete "é" 1 1 0 == ("é", 1) do
+    IO.eprintln "FAIL: sidebar keyboard isolation or byte-counted IME replacement"
+    return 1
+  let tiny := input {} (.scroll (500*64) 640 1 (-1))
+  let endFlick := input (input tiny (.scroll (500*64) 640 1 (-1))) (.scrollStop true)
+  let brake := input endFlick (.scrollStop false)
+  let wheel := (handleEvent { app := {}, wayland := { axisSource := 0 } } {} (.scroll (500*64) 640 0 64)).1
+  unless (match brake.pendingWeb, wheel.pendingWeb with
+    | [.sendInput (.scroll 1 (-1) _ 3), .sendInput (.scroll 2 (-2) _ 3),
+       .sendInput (.scroll 0 0 _ 7), .sendInput (.scroll 0 0 _ 5)],
+      [.sendInput (.scroll 0 224 _ 1)] => true
+    | _, _ => false) do
+    IO.eprintln "FAIL: lost fractional scroll, wheel source, lift or hold brake"
     return 1
 
   -- 4. Verify `LeanUI.WebView` IPC / fallback contract
@@ -1193,6 +1375,7 @@ def main (args : List String) : IO UInt32 := do
   let topFolders := (initTree.filter (·.kind == NoteNodeKind.folder)).take 4 |>.map (·.relPath)
   let firstLeaf := (collectAllLeaves initTree).head?.map (·.relPath) |>.getD ""
   let initUi : ScribeState := {
+    webFocused := true
     theme := mode
     notesRootLabel := notesDir.toString
     tree := initTree
@@ -1281,6 +1464,20 @@ def main (args : List String) : IO UInt32 := do
           let mut webDirty := false
           let nowMs ← IO.monoMsNow
 
+          -- Hit regions reflect the last presented layout, including scroll and resize.
+          -- Anchor native IME candidates to the actual field, not a fixed window point.
+          let fieldId := if app.ui.kitPalette.isOpen then some paletteCardHitId else
+            app.ui.inlineRename.bind fun ir => (app.cachedRows.find? (·.id == ir.rowId)).map (·.widgetId)
+          let field := fieldId.bind fun id => (rt.hitRegions.find? (·.1 == id)).map fun (_, r) =>
+            (⟨r.x / 64, r.y / 64, max 1 (r.w / 64), min 46 (max 1 (r.h / 64))⟩ : Rect)
+          app := { app with nativeImeField := field }
+          if let some (x, y) := app.pointerSub then
+            if app.grab.isNone && app.pointerLogX < (app.ui.shellLayout.effectiveSidebarWidthPx : Int) then
+              let hover := hitTest rt.hitRegions x y
+              if hover != app.ui.hoveredHitId then
+                app := { app with ui := { app.ui with hoveredHitId := hover } }
+                dirty := true
+
           -- 1. Keep WPE viewport synced to `(devW - sbDevW, devH, scale120)`
           let sc := max 1 rt.wayland.scale120
           let (bw, bh) := rt.wayland.deviceBufferSize
@@ -1289,7 +1486,7 @@ def main (args : List String) : IO UInt32 := do
           let desiredSize := (stageDev, max 1 bh, sc)
           if desiredSize != app.lastStageDevSize then
             WebView.resize app.wv stageDev.toUInt32 (max 1 bh).toUInt32 sc.toUInt32
-            app := { app with lastStageDevSize := desiredSize }
+            app := replayHover { app with lastStageDevSize := desiredSize } sc sbDev
             dirty := true
 
           -- 2. Flush queued WebView commands (`execJS`, `sendInput`, `resize`)
@@ -1434,6 +1631,7 @@ def main (args : List String) : IO UInt32 := do
                (ContextMenu.hitPrimaryAt cm vw vh a.pointerLogX a.pointerLogY).isSome then some 4 else some 1
           else if a.ui.kitPalette.isOpen then
             if a.ui.hoveredHitId.any (fun h => h >= paletteRowHitBase) then some 4 else some 1
+          else if a.stageGrab then some a.webCursorShape
           else if let some c := a.ui.shellLayout.cursorOverride a.pointerLogX then
             some c
           else if a.pointerLogX < (a.ui.shellLayout.effectiveSidebarWidthPx : Int) then
@@ -1441,8 +1639,9 @@ def main (args : List String) : IO UInt32 := do
           else
             some a.webCursorShape)
         (externalTextFocus := fun a =>
-          if a.ui.inlineRename.isSome then some ⟨16, 120, 180, 24⟩
-          else if a.ui.kitPalette.isOpen then some ⟨360, 110, 240, 28⟩
+          if a.ui.inlineRename.isSome || a.ui.kitPalette.isOpen then
+            -- Keep text ownership during the first frame, before layout has hit regions.
+            some (a.nativeImeField.getD ⟨max 0 a.pointerLogX, max 0 a.pointerLogY, 1, 1⟩)
           else if a.ui.webFocused then
             a.webImeCaret.map fun r =>
               { r with x := r.x + (a.ui.shellLayout.effectiveSidebarWidthPx : Int) }

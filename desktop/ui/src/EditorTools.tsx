@@ -228,6 +228,32 @@ export function EditorTools(props: EditorToolsProps) {
       if (!view.state.selection.main.empty) setActive(activeFormats(view));
       schedule();
     }
+    let restoreFocus = false;
+    function cancel(event: Event) {
+      if (dragging) {
+        // CodeMirror stops its edge-scroll timer on a no-buttons document move.
+        // Don't synthesize mouseup (which can change the selection) or bubble to window.
+        view.contentDOM.ownerDocument.dispatchEvent(new MouseEvent('mousemove', { buttons: 0 }));
+      }
+      dragging = false;
+      dismissed = true;
+      const hadFocus = layer.contains(document.activeElement);
+      setSelection(false);
+      setPlus(false);
+      close();
+      if (event.type !== 'pointercancel') restoreFocus ||= hadFocus;
+      else if (hadFocus) view.focus();
+    }
+    function windowFocus(event: Event) {
+      if (!(event instanceof CustomEvent)) return;
+      if (event.detail === false) cancel(event);
+      else if (event.detail === true) resume();
+    }
+    function resume() {
+      if (restoreFocus && document.activeElement === document.body) view.focus();
+      restoreFocus = false;
+      schedule();
+    }
     const resize = new ResizeObserver(schedule);
     resize.observe(view.scrollDOM);
     resize.observe(view.contentDOM);
@@ -235,8 +261,10 @@ export function EditorTools(props: EditorToolsProps) {
     if (!view.state.selection.main.empty) setActive(activeFormats(view));
     document.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", release, true);
-    window.addEventListener("pointercancel", release, true);
-    window.addEventListener("blur", release);
+    window.addEventListener("pointercancel", cancel, true);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("orb:window-focus", windowFocus);
+    window.addEventListener("focus", resume);
     window.addEventListener("resize", schedule);
     view.scrollDOM.addEventListener("scroll", schedule);
     view.contentDOM.addEventListener("compositionend", schedule);
@@ -248,8 +276,10 @@ export function EditorTools(props: EditorToolsProps) {
       resize.disconnect();
       document.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", release, true);
-      window.removeEventListener("pointercancel", release, true);
-      window.removeEventListener("blur", release);
+      window.removeEventListener("pointercancel", cancel, true);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("orb:window-focus", windowFocus);
+      window.removeEventListener("focus", resume);
       window.removeEventListener("resize", schedule);
       view.scrollDOM.removeEventListener("scroll", schedule);
       view.contentDOM.removeEventListener("compositionend", schedule);

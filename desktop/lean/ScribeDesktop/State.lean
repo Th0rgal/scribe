@@ -378,8 +378,7 @@ def reduce (st : ScribeState) (act : ScribeAction) : ScribeState :=
       kitPalette := st.kitPalette.openFresh
       kitContextMenu := none
       inlineRename := none
-      inlineRenameParentFolder := none
-      webFocused := false }
+      inlineRenameParentFolder := none }
   | .closePalette =>
     { st with kitPalette := st.kitPalette.close }
   | .openContextMenu cm =>
@@ -412,7 +411,50 @@ The host divides by its own `wpe_scale` and zooms the page by `scale120`, so it 
 relative to the stage origin (right of the `sbDevW`-wide native sidebar), not logical px. -/
 def webStagePointDev (scale120 : Nat) (sbDevW : Nat) (x y : Int) : Int × Int :=
   let sc : Int := (max 1 scale120 : Nat)
-  (max 0 (x * sc / (64 * 120) - (sbDevW : Int)), max 0 (y * sc / (64 * 120)))
+  -- Quantize once to the nearest physical pixel. Truncating here systematically
+  -- shifts fractional positions up/left before WebKit computes DOM coordinates.
+  -- Keep signed coordinates for selection autoscroll outside the viewport.
+  ((x * sc + 3840) / (64 * 120) - (sbDevW : Int), (y * sc + 3840) / (64 * 120))
+
+/-- The projection is within half a device pixel, including outside a captured stage. -/
+theorem stage_rounding_bound (x : Int) (sc sb : Nat) :
+    let device := (webStagePointDev sc sb x 0).1 + sb
+    (device * 7680 - x * (max 1 sc : Nat)).natAbs ≤ 3840 := by
+  simp only [webStagePointDev]
+  omega
+
+/-- Wayland's implicit grab covers the whole window. Keep its original client surface
+    even when subsequent buttons or motion cross the native/WebKit divider. -/
+inductive PointerOwner where
+  | stage | native
+  deriving BEq, DecidableEq, Inhabited
+
+structure PointerGrab where
+  owner : PointerOwner
+  held : List Nat
+  deriving Inhabited
+
+/-- The first press selects the owner. An unmatched release has no recipient. -/
+def routeButton (grab : Option PointerGrab) (hit : PointerOwner) (button : Nat) (down : Bool) :
+    Option PointerOwner × Option PointerGrab :=
+  match grab with
+  | none => if down then (some hit, some ⟨hit, [button]⟩) else (none, none)
+  | some g =>
+    if down == g.held.contains button then (none, grab)
+    else
+      let held := if down then button :: g.held else g.held.erase button
+      (some g.owner, if held.isEmpty then none else some { g with held })
+
+/-- A matching release is delivered to the first surface, regardless of the new hit. -/
+theorem release_to_owner (g : PointerGrab) (hit : PointerOwner) (button : Nat)
+    (h : button ∈ g.held) :
+    (routeButton (some g) hit button false).1 = some g.owner := by
+  simp [routeButton, h]
+
+/-- The final release ends capture even outside the original surface. -/
+theorem last_release_ends_grab (owner hit : PointerOwner) (button : Nat) :
+    routeButton (some ⟨owner, [button]⟩) hit button false = (some owner, none) := by
+  simp [routeButton]
 
 /-- Committed text forwarded to WPE as `imeCommit`. Plain ASCII typing already reaches WebKit via
 the keysym path, so forwarding it again would insert every character twice. -/
