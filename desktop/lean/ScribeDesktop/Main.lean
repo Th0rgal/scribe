@@ -354,6 +354,7 @@ structure LiveApp where
   pendingBg : List BgCommand := []
   pendingWeb : List WebCommand := []
   modsHeld : UInt32 := 0
+  committedSyms : List UInt32 := []
   pointerSub : Option (Int × Int) := none
   grab : Option PointerGrab := none
   windowActive : Bool := true
@@ -574,7 +575,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     ({ a with modsHeld := mods }, none)
 
   | .windowFocus f =>
-    let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none }
+    let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none, committedSyms := [] }
     let a1 := enqueueWebInput { a0 with windowActive := f } (.focus f)
     (replayHover a1 sc sbDevW, some vp)
 
@@ -795,8 +796,13 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     else if st.kitPalette.isOpen then
       (refreshCaches { a with ui := { st with kitPalette := st.kitPalette.insertText utf8 } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome && forwardTextAsImeCommit utf8 then
-      -- Plain ASCII already reaches WebKit through the keysym path; only forward composed text.
-      (enqueueWebInput a (.imeCommit 0 0 utf8), none)
+      -- XKB emits key + text together. Replace only the immediately paired key
+      -- before the queue is flushed; sending both inserts the character twice.
+      let a0 := match a.pendingWeb.reverse with
+        | .sendInput (.keysym sym true _) :: rest =>
+          { a with pendingWeb := rest.reverse, committedSyms := sym :: a.committedSyms.erase sym }
+        | _ => a
+      (enqueueWebInput a0 (.imeCommit 0 0 utf8), none)
     else (a, none)
 
   | .preedit utf8 cb ce =>
@@ -829,7 +835,9 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
     let effMods := if mods != 0 then mods else nextHeldMods a.modsHeld sym state
     let a0 := { a with modsHeld := nextHeldMods effMods sym state }
     if state == .released then
-      if st.webFocused && !modalOpen then
+      if a0.committedSyms.contains sym then
+        ({ a0 with committedSyms := a0.committedSyms.erase sym }, none)
+      else if st.webFocused && !modalOpen then
         (enqueueWebInput a0 (.keysym sym false (wpeMods effMods)), none)
       else (a0, none)
     else
@@ -1030,6 +1038,16 @@ def runSelfTest : IO UInt32 := do
         IO.eprintln s!"FAIL: stage transform at scale120={sc}, x={x}"
         return 1
 
+  let editing : LiveApp := { ui := { webFocused := true }, webImeCaret := some ⟨7, 9, 2, 20⟩ }
+  let accent := input (input (input editing (.key 0xe9 0 .pressed)) (.text "é")) (.key 0xe9 0 .released)
+  let ascii := input (input editing (.key 97 0 .pressed)) (.text "a")
+  let composed := input editing (.imeBatch 0 0 "'" "" 0 0)
+  unless (match accent.pendingWeb, ascii.pendingWeb, composed.pendingWeb with
+    | [.sendInput (.imeCommit 0 0 "é")], [.sendInput (.keysym 97 true _)],
+      [.sendInput (.imeCommit 0 0 "'") , .sendInput (.imePreedit "" 0 0)] => true
+    | _, _, _ => false) do
+    IO.eprintln "FAIL: duplicate layout keysym or missing composed ASCII"
+    return 1
   let tiny := input {} (.scroll (500*64) 640 1 (-1))
   let endFlick := input (input tiny (.scroll (500*64) 640 1 (-1))) (.scrollStop true)
   let brake := input endFlick (.scrollStop false)
