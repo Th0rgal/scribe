@@ -134,7 +134,11 @@ def geometry(targets, width, height):
         pointer = click['pointer']
         delta = [pointer['x'] - x, pointer['y'] - y]
         # Report transport rounding separately; gate on actual hit and both caret boxes.
-        ok = (target['expected'] == target['intended'] == click['delivered'] == click['head'] == click['anchor']
+        painted = click['painted']
+        ok = (click['inEditor'] and not click['buttons'] and painted
+              and max(map(abs, delta)) * args.scale <= 1.001
+              and abs((painted['left'] + painted['right']) / 2 - target['edge']) * args.scale <= 1.001
+              and target['expected'] == target['intended'] == click['delivered'] == click['head'] == click['anchor']
               and all(box and abs(box['left'] - target['edge']) <= 1 and box['top'] <= y <= box['bottom']
                       for box in (click['caret'], click['dom'])))
         results.append(dict(target=target, click=click, delta=[dx, dy], pointer_delta=delta, ok=bool(ok)))

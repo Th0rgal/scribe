@@ -1,4 +1,4 @@
-// bun install --frozen-lockfile && bun add --no-save playwright-core@1.66.0
+// bun install --frozen-lockfile
 // CHROMIUM=/path/to/chromium bun tests/editor.browser.mjs
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
@@ -141,6 +141,22 @@ try {
     await page.getByText(/Note or selection changed/).waitFor();
     assert.equal(await page.locator('.cp-review').count(), 0);
     await page.getByLabel('Close Copilot').click();
+    // Chromium headless uses an isolated clipboard, never the desktop seat.
+    await editor.focus();
+    await key('Control+Home');
+    await key('Shift+End');
+    await key('Control+c');
+    await key('End');
+    const saved = page.waitForRequest(r => new URL(r.url()).pathname === '/api/note' &&
+      r.method() === 'POST' && r.postDataJSON().markdown.startsWith('StartStart\n'));
+    await key('Control+v');
+    await saved;
+    assert.equal(await line(0).textContent(), 'StartStart');
+    await key('Control+z');
+    assert.equal(await line(0).textContent(), 'Start');
+    await key('Control+y');
+    assert.equal(await line(0).textContent(), 'StartStart');
+    await key('Control+z');
     await geometry(page, scale);
     assert.deepEqual(errors, []);
     await page.close();
