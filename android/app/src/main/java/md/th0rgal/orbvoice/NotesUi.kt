@@ -71,6 +71,11 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
@@ -572,7 +577,8 @@ fun ScribeNoteEditorScreen(
                 // Code / Edit View: Single-line Title (Enter -> jumps straight to Body) + Body editor
                 BasicTextField(
                     value = title,
-                    onValueChange = { incoming ->
+                    onValueChange = { raw ->
+                        val incoming = raw.replace("\r\n", "\n").replace('\r', '\n')
                         if (incoming.contains('\n')) {
                             val idx = incoming.indexOf('\n')
                             val cleanTitle = incoming.substring(0, idx)
@@ -591,16 +597,17 @@ fun ScribeNoteEditorScreen(
                             onTitleChange(incoming)
                         }
                     },
-                    singleLine = true,
+                    // A singleLine field asks many keyboards for Next/Done, not Return.
+                    // Keep the title visually one line and intercept the newline above.
+                    maxLines = 1,
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.Sentences,
                         autoCorrectEnabled = true,
-                        imeAction = ImeAction.Next
+                        imeAction = ImeAction.Default
                     ),
                     keyboardActions = KeyboardActions(
-                        onNext = {
-                            try { bodyFocusRequester.requestFocus() } catch (_: Exception) {}
-                        }
+                        onNext = { bodyFocusRequester.requestFocus() },
+                        onDone = { bodyFocusRequester.requestFocus() }
                     ),
                     textStyle = TextStyle(
                         color = OrbFgStrong,
@@ -612,6 +619,13 @@ fun ScribeNoteEditorScreen(
                     cursorBrush = SolidColor(OrbBlue),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onPreviewKeyEvent { event ->
+                            if (event.key != Key.Enter && event.key != Key.NumPadEnter) false
+                            else {
+                                if (event.type == KeyEventType.KeyDown) bodyFocusRequester.requestFocus()
+                                true
+                            }
+                        }
                         .focusRequester(titleFocusRequester),
                     decorationBox = { inner ->
                         if (title.isEmpty()) {

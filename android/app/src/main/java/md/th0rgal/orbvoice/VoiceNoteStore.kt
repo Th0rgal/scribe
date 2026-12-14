@@ -36,7 +36,12 @@ data class VoiceNote(
     val body: String = "",
     val updatedAtMs: Long = createdAtMs,
     val hindsightDocId: String = "",
-    val syncedContentHash: String = ""
+    val syncedContentHash: String = "",
+    // Remote bytes may contain frontmatter/CRLF that the local renderer does not reproduce.
+    val syncedLocalHash: String = "",
+    val hidden: Boolean = false,
+    val pendingDelete: Boolean = false,
+    val attemptedHash: String = ""
 ) {
     val isTextNote: Boolean
         get() = engineUsed == "text" || (audioPath.isBlank() && segments.isEmpty() && durationMs == 0L)
@@ -76,7 +81,7 @@ object VoiceNoteStore {
 
     fun newNoteId(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
-        return fmt.format(Date())
+        return fmt.format(Date()) + "_" + java.util.UUID.randomUUID().toString().take(8)
     }
 
     fun formatTimestamp(ms: Long): String {
@@ -109,13 +114,9 @@ object VoiceNoteStore {
         val tmp = File(file.parentFile, "${file.name}.tmp")
         try {
             tmp.writeText(content)
-            if (!tmp.renameTo(file)) {
-                file.writeText(content)
-                tmp.delete()
-            }
-        } catch (_: Exception) {
-            try { tmp.delete() } catch (_: Exception) {}
-            file.writeText(content)
+            check(tmp.renameTo(file)) { "Could not commit ${file.name}" }
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -198,7 +199,12 @@ object VoiceNoteStore {
         return text
     }
 
-    fun saveNote(context: Context, note: VoiceNote) {
+    internal fun create(context: Context, note: VoiceNote) = synchronized(ioLock) {
+        check(!File(note.jsonPath).exists())
+        saveNote(context, note)
+    }
+
+    private fun saveNote(context: Context?, note: VoiceNote) {
         synchronized(ioLock) {
             val isText = note.isTextNote
             val mdContent = if (isText) renderTextNoteMarkdown(note) else renderMarkdown(note)
@@ -220,9 +226,7 @@ object VoiceNoteStore {
                 put("markdown_path", note.markdownPath)
                 put("engine_used", note.engineUsed)
                 put("speaker_count", note.speakerCount)
-                put("synced_to_spark", note.syncedToSpark)
-                if (note.hindsightDocId.isNotBlank()) put("hindsight_doc_id", note.hindsightDocId)
-                if (note.syncedContentHash.isNotBlank()) put("synced_content_hash", note.syncedContentHash)
+                putSyncState(note)
                 put("summary", computedSummary)
                 if (isText) {
                     put("body", note.body)
@@ -243,7 +247,7 @@ object VoiceNoteStore {
             writeTextAtomic(File(note.jsonPath), root.toString(2))
 
             // Mirror transcript & audio to public MediaStore Documents/OrbVoice only for voice notes in app-private dir
-            if (!isText) {
+            if (!isText && context != null) {
                 val publicRoot = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
                     "OrbVoice"
@@ -311,13 +315,19 @@ object VoiceNoteStore {
         return sb.toString()
     }
 
-    fun loadAllNotes(context: Context): List<VoiceNote> {
-        val dir = notesDir(context)
+    fun loadAllNotes(context: Context) = loadRecords(notesDir(context)).filterNot { it.hidden }
+
+    internal fun loadRecords(dir: File): List<VoiceNote> = synchronized(ioLock) {
         val jsonFiles = dir.listFiles { f -> f.isFile && f.extension == "json" }
             .orEmpty()
 
-        return jsonFiles.mapNotNull { jf ->
-            try {
+        jsonFiles.mapNotNull { readNote(it) }.sortedByDescending { maxOf(it.createdAtMs, it.updatedAtMs) }
+    }
+
+    private fun readNote(jf: File): VoiceNote? {
+        if (!jf.isFile) return null
+        val dir = jf.parentFile
+        return try {
                 val obj = JSONObject(jf.readText())
                 val segArr = obj.optJSONArray("segments") ?: JSONArray()
                 val segs = ArrayList<TranscriptSegment>(segArr.length())
@@ -366,15 +376,82 @@ object VoiceNoteStore {
                     body = rawBody,
                     updatedAtMs = updatedAt,
                     hindsightDocId = obj.optString("hindsight_doc_id", ""),
-                    syncedContentHash = obj.optString("synced_content_hash", "")
+                    syncedContentHash = obj.optString("synced_content_hash", ""),
+                    syncedLocalHash = obj.optString("synced_local_hash", ""),
+                    hidden = obj.optBoolean("hidden"),
+                    pendingDelete = obj.optBoolean("pending_delete"),
+                    attemptedHash = obj.optString("attempted_hash", "")
                 )
-            } catch (_: Exception) {
-                null
-            }
-        }.sortedByDescending { maxOf(it.createdAtMs, it.updatedAtMs) }
+        } catch (_: Exception) {
+            null
+        }
     }
 
-    fun renameSpeaker(context: Context, note: VoiceNote, speakerIndex: Int, newName: String): VoiceNote {
+    private fun JSONObject.putSyncState(note: VoiceNote) {
+        put("synced_to_spark", note.syncedToSpark)
+        put("hindsight_doc_id", note.hindsightDocId)
+        put("synced_content_hash", note.syncedContentHash)
+        put("synced_local_hash", note.syncedLocalHash)
+        put("hidden", note.hidden)
+        put("pending_delete", note.pendingDelete)
+        put("attempted_hash", note.attemptedHash)
+    }
+
+    // Only patch metadata on acknowledgement/deletion. Never write an old snapshot's files.
+    private fun patch(note: VoiceNote) {
+        val file = File(note.jsonPath)
+        val root = JSONObject(file.readText())
+        root.putSyncState(note)
+        writeTextAtomic(file, root.toString(2))
+    }
+
+    internal fun current(note: VoiceNote) = synchronized(ioLock) { readNote(File(note.jsonPath)) }
+
+    internal fun saveEdit(context: Context?, base: VoiceNote, edited: VoiceNote, new: Boolean = false): VoiceNote? =
+        synchronized(ioLock) {
+            val disk = current(base)
+            if (new && !File(base.jsonPath).exists()) {
+                saveNote(context, edited.copy(syncedToSpark = false))
+                return@synchronized edited.copy(syncedToSpark = false)
+            }
+            if (disk == null || disk.hidden || disk.id != base.id || disk.updatedAtMs != base.updatedAtMs ||
+                disk.markdown() != base.markdown()) {
+                return@synchronized null
+            }
+            val dirty = edited.copy(
+                updatedAtMs = maxOf(System.currentTimeMillis(), disk.updatedAtMs + 1),
+                syncedToSpark = false, hindsightDocId = disk.hindsightDocId,
+                syncedContentHash = disk.syncedContentHash, syncedLocalHash = disk.syncedLocalHash,
+                attemptedHash = disk.attemptedHash
+            )
+            saveNote(context, dirty)
+            dirty
+        }
+
+    internal fun beginUpload(snapshot: VoiceNote, hash: String): Boolean = synchronized(ioLock) {
+        if (current(snapshot) != snapshot || snapshot.hidden) return false
+        patch(snapshot.copy(attemptedHash = hash))
+        true
+    }
+
+    internal fun acknowledge(snapshot: VoiceNote, hash: String) = synchronized(ioLock) {
+        val disk = current(snapshot) ?: return@synchronized
+        if (disk.documentId() != snapshot.documentId() || disk.attemptedHash != hash) return@synchronized
+        // The server received this base even if the user typed or deleted during the POST.
+        patch(disk.copy(
+            syncedToSpark = !disk.hidden && disk.markdown() == snapshot.markdown(),
+            hindsightDocId = snapshot.documentId(), syncedContentHash = hash,
+            syncedLocalHash = hash, attemptedHash = "", pendingDelete = disk.hidden
+        ))
+    }
+
+    internal fun finishDeletion(snapshot: VoiceNote) = synchronized(ioLock) {
+        if (snapshot.hidden && current(snapshot) == snapshot) {
+            patch(snapshot.copy(pendingDelete = false, attemptedHash = ""))
+        }
+    }
+
+    fun renameSpeaker(context: Context, note: VoiceNote, speakerIndex: Int, newName: String): VoiceNote? {
         val updated = note.copy(
             segments = note.segments.map { seg ->
                 if (seg.speakerIndex == speakerIndex) seg.copy(speakerName = newName.trim().ifBlank { seg.speakerName })
@@ -382,14 +459,15 @@ object VoiceNoteStore {
             },
             updatedAtMs = System.currentTimeMillis()
         )
-        saveNote(context, updated)
-        return updated
+        return saveEdit(context, note, updated)
     }
 
-    fun deleteNote(note: VoiceNote) {
-        try { if (note.audioPath.isNotBlank()) File(note.audioPath).delete() } catch (_: Exception) {}
-        try { File(note.markdownPath).delete() } catch (_: Exception) {}
-        try { File(note.jsonPath).delete() } catch (_: Exception) {}
+    fun deleteNote(note: VoiceNote): Boolean = synchronized(ioLock) {
+        val disk = current(note) ?: return false
+        if (disk.hidden || disk.id != note.id || disk.updatedAtMs != note.updatedAtMs ||
+            disk.markdown() != note.markdown()) return false
+        patch(disk.copy(hidden = true, pendingDelete = disk.syncedContentHash.isNotBlank() || disk.attemptedHash.isNotBlank()))
+        true
     }
 
     private fun parseRemoteMarkdown(rawMarkdown: String, fallbackTitle: String): Pair<String, String> {
@@ -426,10 +504,9 @@ object VoiceNoteStore {
      * Merges remote notes pulled from Hindsight (`scribe/`) into the local store without
      * clobbering unsynced local edits or duplicating legacy `scribe/phone/<id>.md` notes.
      */
-    fun mergeRemoteNotes(context: Context, remotes: List<HindsightSyncClient.RemoteNote>): Int {
+    internal fun mergeRemoteNotes(dir: File, remotes: List<HindsightSyncClient.RemoteNote>, editing: String? = null): Int = synchronized(ioLock) {
         if (remotes.isEmpty()) return 0
-        val dir = notesDir(context)
-        val existing = loadAllNotes(context)
+        val existing = loadRecords(dir)
         val byDocId = existing.filter { it.hindsightDocId.isNotBlank() }.associateBy { it.hindsightDocId }
         val byId = existing.associateBy { it.id }
         var pulled = 0
@@ -441,10 +518,20 @@ object VoiceNoteStore {
                 null
             }
             val local = byDocId[remote.docId]
-                ?: byId[remote.id]
-                ?: phoneLegacyId?.let { byId[it] }
+                ?: byId[remote.id]?.takeIf { it.hindsightDocId.isBlank() }
+                ?: phoneLegacyId?.let { byId[it] }?.takeIf { it.hindsightDocId.isBlank() }
+            if (local?.hidden == true || (editing != null && local?.id == editing)) continue
+            val deleted = HindsightSyncClient.deletionBase(remote.markdown)
+            if (deleted != null) {
+                if (local != null && local.isClean() && local.syncedContentHash == deleted) {
+                    patch(local.copy(hidden = true))
+                    pulled++
+                }
+                continue
+            }
 
             if (local == null) {
+                if (File(dir, "${remote.id}.json").exists() || File(dir, "${remote.id}.md").exists()) continue
                 val (parsedTitle, parsedBody) = parseRemoteMarkdown(remote.markdown, remote.title)
                 val note = VoiceNote(
                     id = remote.id,
@@ -464,31 +551,27 @@ object VoiceNoteStore {
                     hindsightDocId = remote.docId,
                     syncedContentHash = remote.contentHash
                 )
-                saveNote(context, note)
+                saveNote(null, note.copy(syncedLocalHash = HindsightSyncClient.sha256(note.markdown())))
                 pulled++
                 continue
             }
 
-            val localMd = if (local.isTextNote) renderTextNoteMarkdown(local) else renderMarkdown(local)
-            val localHash = HindsightSyncClient.sha256(localMd)
+            val localHash = HindsightSyncClient.sha256(local.markdown())
             if (localHash == remote.contentHash) {
-                if (!local.syncedToSpark || local.hindsightDocId != remote.docId || local.syncedContentHash != remote.contentHash) {
-                    saveNote(
-                        context,
-                        local.copy(
-                            syncedToSpark = true,
-                            hindsightDocId = remote.docId,
-                            syncedContentHash = remote.contentHash
-                        )
-                    )
+                val synced = local.copy(syncedToSpark = true, hindsightDocId = remote.docId,
+                    syncedContentHash = remote.contentHash, syncedLocalHash = localHash, attemptedHash = "")
+                if (synced != local) patch(synced)
+                continue
+            }
+            if (local.syncedContentHash == remote.contentHash) {
+                // Migrate old imports only if parsing the exact base reproduces this note.
+                if (local.syncedToSpark && local.syncedLocalHash.isEmpty() && local.isTextNote &&
+                    parseRemoteMarkdown(remote.markdown, remote.title) == (local.title to local.body)) {
+                    patch(local.copy(syncedLocalHash = localHash))
                 }
                 continue
             }
-
-            // Only update local from remote when it's a text note with no unpushed local edits
-            val hasUnpushedLocalEdits = !local.syncedToSpark ||
-                (local.syncedContentHash.isNotBlank() && localHash != local.syncedContentHash)
-            if (local.isTextNote && !hasUnpushedLocalEdits) {
+            if (local.isTextNote && local.isClean()) {
                 val (parsedTitle, parsedBody) = parseRemoteMarkdown(remote.markdown, remote.title)
                 val updated = local.copy(
                     title = parsedTitle,
@@ -499,7 +582,7 @@ object VoiceNoteStore {
                     hindsightDocId = remote.docId,
                     syncedContentHash = remote.contentHash
                 )
-                saveNote(context, updated)
+                saveNote(null, updated.copy(syncedLocalHash = HindsightSyncClient.sha256(updated.markdown())))
                 pulled++
             }
         }

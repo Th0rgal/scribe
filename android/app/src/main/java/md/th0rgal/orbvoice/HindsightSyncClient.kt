@@ -59,7 +59,58 @@ object HindsightSyncClient {
         }
     }
 
-    suspend fun syncNote(
+    private val marker = Regex("<!-- scribe-deleted-v1:([0-9a-f]{64}) -->")
+    fun deletionBase(markdown: String) = marker.matchEntire(markdown)?.groupValues?.get(1)
+    fun deletionMarker(hash: String): String {
+        require(hash.matches(Regex("[0-9a-f]{64}")))
+        return "<!-- scribe-deleted-v1:$hash -->"
+    }
+
+    // MCP may return a JSON-RPC error or tool-level failure even over HTTP 200.
+    internal fun accepted(body: String): Boolean = runCatching {
+        val data = body.lineSequence().filter { it.startsWith("data:") }
+            .map { it.removePrefix("data:").trimStart() }.toList()
+        val rpc = JSONObject(if (data.isEmpty()) body else data.joinToString("\n"))
+        if (!rpc.isNull("error") || rpc.optString("id") != "1") return false
+        val result = rpc.getJSONObject("result")
+        fun failed(obj: JSONObject) = obj.optBoolean("isError") || !obj.isNull("error") ||
+            !obj.optBoolean("success", true) || !obj.optBoolean("ok", true) ||
+            obj.optString("status").lowercase() in setOf("error", "failed", "failure")
+        if (failed(result)) return false
+        val structured = result.optJSONObject("structuredContent")
+        if (structured != null && failed(structured)) return false
+        val content = result.optJSONArray("content")
+        var valid = structured != null || result.optBoolean("success") || result.optBoolean("ok")
+        for (i in 0 until (content?.length() ?: 0)) {
+            val text = content!!.getJSONObject(i).optString("text").trim()
+            if (text.startsWith("{") && failed(JSONObject(text))) return false
+            if (Regex("(?i)^(error|failed|failure|exception)\\b").containsMatchIn(text)) return false
+            if (text.isNotBlank()) valid = true
+        }
+        valid
+    }.getOrDefault(false)
+
+    /** Only an explicit 404 represents absence. An incomplete read never authorizes a write. */
+    internal fun readMarkdown(docId: String, token: String): String? {
+        require(docId.startsWith("$DEFAULT_FOLDER/") && docId.split('/').none { it == ".." || it == "." })
+        val conn = URL("$DEFAULT_API_URL/v1/default/banks/$DEFAULT_BANK/documents/${encodeDocPath(docId)}")
+            .openConnection() as HttpURLConnection
+        try {
+            conn.useCaches = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 20_000
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Accept", "application/json")
+            if (conn.responseCode == 404) return null
+            check(conn.responseCode == 200) { "HTTP ${conn.responseCode}" }
+            return markdownOf(JSONObject(conn.inputStream.bufferedReader().use { it.readText() }))
+        } finally { conn.disconnect() }
+    }
+
+    private fun markdownOf(obj: JSONObject): String =
+        (obj.opt("original_text") as? String) ?: (obj.opt("content") as? String) ?: error("Missing document content")
+
+    internal suspend fun syncNote(
         noteId: String,
         title: String,
         markdown: String,
@@ -68,8 +119,12 @@ object HindsightSyncClient {
         apiUrl: String = DEFAULT_API_URL,
         bankId: String = DEFAULT_BANK,
         folder: String = DEFAULT_FOLDER,
-        documentId: String? = null
+        documentId: String? = null,
+        deletion: Boolean = false
     ): SyncResult = withContext(Dispatchers.IO) {
+        if (deletion != (deletionBase(markdown.trim()) != null) || (deletion && documentId.isNullOrBlank())) {
+            return@withContext SyncResult(false, "", "Reserved deletion marker")
+        }
         if (markdown.isBlank()) {
             return@withContext SyncResult(false, "", "Empty note")
         }
@@ -81,7 +136,7 @@ object HindsightSyncClient {
         }
 
         val cleanFolder = folder.trim().trim('/')
-        val docId = documentId?.trim()?.takeIf { it.isNotBlank() } ?: "$cleanFolder/$noteId.md"
+        val docId = documentId?.takeIf { it.isNotBlank() } ?: "$cleanFolder/$noteId.md"
         val relPath = docId.removePrefix("$cleanFolder/").trimStart('/')
         val parentRel = relPath.substringBeforeLast('/', missingDelimiterValue = "")
         val folderPath = if (parentRel.isNotBlank()) "$cleanFolder/$parentRel" else cleanFolder
@@ -128,14 +183,16 @@ object HindsightSyncClient {
                 setRequestProperty("User-Agent", "Scribe-Android/1.0")
                 setRequestProperty("Authorization", "Bearer $apiToken")
             }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            conn.disconnect()
-            if (code in 200..299) {
-                SyncResult(true, docId)
-            } else {
-                SyncResult(false, docId, "HTTP $code")
-            }
+            try {
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
+                val code = conn.responseCode
+                when {
+                    code !in 200..299 -> SyncResult(false, docId, "HTTP $code")
+                    !accepted(conn.inputStream.bufferedReader().use { it.readText() }) ->
+                        SyncResult(false, docId, "MCP retain failed")
+                    else -> SyncResult(true, docId)
+                }
+            } finally { conn.disconnect() }
         } catch (e: Exception) {
             SyncResult(false, docId, e.message ?: "Sync failed")
         }
@@ -181,12 +238,12 @@ object HindsightSyncClient {
                 }
                 if (conn.responseCode !in 200..299) {
                     conn.disconnect()
-                    break
+                    error("Failed to list documents")
                 }
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
                 val root = JSONObject(body)
-                val items = root.optJSONArray("items") ?: root.optJSONArray("documents") ?: JSONArray()
+                val items = root.optJSONArray("items") ?: root.getJSONArray("documents")
                 if (items.length() == 0) break
                 for (i in 0 until items.length()) {
                     val item = items.optJSONObject(i) ?: continue
@@ -204,10 +261,12 @@ object HindsightSyncClient {
                         setRequestProperty("User-Agent", "Scribe-Android/1.0")
                         setRequestProperty("Authorization", "Bearer $apiToken")
                     }
-                    if (dConn.responseCode in 200..299) {
+                    try {
+                        if (dConn.responseCode == 404) continue
+                        check(dConn.responseCode == 200)
                         val dBody = dConn.inputStream.bufferedReader().use { it.readText() }
                         val dObj = JSONObject(dBody)
-                        val md = dObj.optString("original_text").ifBlank { dObj.optString("content") }
+                        val md = markdownOf(dObj)
                         val meta = dObj.optJSONObject("metadata")
                         val title = meta?.optString("title")?.takeIf { it.isNotBlank() }
                             ?: relPath.substringAfterLast('/').removeSuffix(".md")
@@ -229,15 +288,14 @@ object HindsightSyncClient {
                                 )
                             )
                         }
-                    }
-                    dConn.disconnect()
+                    } finally { dConn.disconnect() }
                 }
                 val total = root.optInt("total", -1)
                 offset += items.length()
                 if (items.length() < pageSize || (total >= 0 && offset >= total)) break
             }
         } catch (_: Exception) {
-            // Best-effort offline-safe pull
+            error("Hindsight pull incomplete")
         }
         out
     }

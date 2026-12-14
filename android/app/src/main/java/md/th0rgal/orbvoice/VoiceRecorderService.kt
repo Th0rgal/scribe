@@ -1396,16 +1396,16 @@ class VoiceRecorderService : Service() {
                 syncedToSpark = false,
                 segments = resolvedSegments
             )
-            VoiceNoteStore.saveNote(this, note)
+            VoiceNoteStore.create(this, note)
 
             // 3. Best-effort compress WAV -> MP3 only if we fell back to WAV above
             if (audioFile == wavFile) {
                 val mp3File = File(dir, "$noteId.mp3")
                 if (encodeMp3ViaFfmpeg(wavFile, mp3File)) {
-                    wavFile.delete()
-                    audioFile = mp3File
-                    note = note.copy(audioPath = mp3File.absolutePath)
-                    VoiceNoteStore.saveNote(this, note)
+                    VoiceNoteStore.saveEdit(this, note, note.copy(audioPath = mp3File.absolutePath))?.let {
+                        note = it
+                        wavFile.delete()
+                    }
                 }
             }
 
@@ -1415,40 +1415,19 @@ class VoiceRecorderService : Service() {
                 _state.value = _state.value.copy(statusMessage = "Polishing transcript (${orbCfg.fastModel})…")
                 val polished = OrbRouterClient.polishFullNote(orbCfg, note)
                 if (polished != null) {
-                    note = note.copy(
+                    val updated = note.copy(
                         title = polished.title,
                         summary = polished.summary,
                         segments = polished.segments,
                         engineUsed = "${note.engineUsed} · ${orbCfg.fastModel}"
                     )
-                    VoiceNoteStore.saveNote(this, note)
+                    note = VoiceNoteStore.saveEdit(this, note, updated) ?: note
                 }
             }
 
             // 5. Auto-sync finished voice note to Hindsight once (after final polish/title)
             if (elCfg.hindsightToken.isNotBlank()) {
-                val mdFile = File(note.markdownPath)
-                if (mdFile.isFile) {
-                    val mdBody = mdFile.readText()
-                    val syncRes = kotlinx.coroutines.runBlocking {
-                        HindsightSyncClient.syncNote(
-                            noteId = note.id,
-                            title = note.title,
-                            markdown = mdBody,
-                            isVoice = true,
-                            apiToken = elCfg.hindsightToken,
-                            documentId = note.hindsightDocId.ifBlank { null }
-                        )
-                    }
-                    if (syncRes.ok) {
-                        note = note.copy(
-                            syncedToSpark = true,
-                            hindsightDocId = syncRes.documentId,
-                            syncedContentHash = HindsightSyncClient.sha256(mdBody)
-                        )
-                        VoiceNoteStore.saveNote(this, note)
-                    }
-                }
+                kotlinx.coroutines.runBlocking { NoteSync.push(note, elCfg.hindsightToken) }
             }
 
             _state.value = RecorderState(
