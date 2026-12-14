@@ -81,6 +81,7 @@ allow = [
   "LeanUI.FFI=LeanUI.FFI.wvCreate=lean_ui_wv_create",
   "LeanUI.FFI=LeanUI.FFI.wvDestroy=lean_ui_wv_destroy",
   "LeanUI.FFI=LeanUI.FFI.wvResize=lean_ui_wv_resize",
+  "LeanUI.FFI=LeanUI.FFI.wvSetZeroCopy=lean_ui_wv_set_zero_copy",
   "LeanUI.FFI=LeanUI.FFI.wvLoad=lean_ui_wv_load",
   "LeanUI.FFI=LeanUI.FFI.wvEvalJs=lean_ui_wv_eval_js",
   "LeanUI.FFI=LeanUI.FFI.wvPostMessage=lean_ui_wv_post_message",
