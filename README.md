@@ -17,6 +17,10 @@
 
 Every note (unless tagged `#private` / `#nosync` or `sync: false`) is automatically content-address synced (`SHA-256`) into your **`thomas`** Hindsight bank under `document_id = "scribe/<rel_path>"` (`folder_path = "scribe"`), so all notes are backed up and queryable by your assistants without cluttering the editor with a Hindsight or Notion browser.
 
+Use Scribe’s Delete action (not an external file manager) to delete across devices. A deletion replaces the matching remote revision with `<!-- scribe-deleted-v1:SHA256 -->`, where `SHA256` is the lowercase hash of the previous Markdown. Update **both clients before deleting**: older clients may display a marker as a note. Desktop keeps deleted files under `$XDG_STATE_HOME/scribe/deleted-notes/` (default `~/.local/state/scribe/deleted-notes/`); restore by importing under a new name. This is not a secure erase.
+
+When both devices have changed a note independently, desktop leaves both versions intact and reports `conflicts` in `/api/health` → `last_sync`. Save a copy under a new name before reconciling. Hindsight does not provide an atomic compare-and-swap here; simultaneous uploads are not a collaborative editing protocol.
+
 ## The Verity Lean Stack
 
 `scribe` is part of **[The Verity Lean Stack](https://veritylabs.dev/tools)** — an open-source Lean 4 toolchain, runtime, compiler, and verified application ecosystem:
