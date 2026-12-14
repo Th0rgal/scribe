@@ -1018,8 +1018,8 @@ def runSelfTest : IO UInt32 := do
   unless drag.stageGrab && up.grab.isNone && lost.grab.isNone &&
       orphan.pendingWeb.length == lost.pendingWeb.length &&
       (match up.pendingWeb with
-       | [.sendInput (.pointerButton _ _ 1 true _), .sendInput (.pointerMove 0 10 _),
-          .sendInput (.pointerButton 0 10 1 false _)] => true
+       | [.sendInput (.pointerButton _ _ 1 true _), .sendInput (.pointerMove (-219) 10 _),
+          .sendInput (.pointerButton (-219) 10 1 false _)] => true
        | _ => false) do
     IO.eprintln "FAIL: stage drag across sidebar or stale release after focus loss"
     return 1
@@ -1034,7 +1034,7 @@ def runSelfTest : IO UInt32 := do
     for x in [221*64, 340*64+1, 702*64+31, 1300*64+63] do
       let (wx, wy) := webStagePointDev sc sb x x
       let residual := x * (sc : Int) - (wx + sb) * 7680
-      unless wx + sb == wy && residual >= 0 && residual < 7680 do
+      unless wx + sb == wy && residual.natAbs <= 3840 do
         IO.eprintln s!"FAIL: stage transform at scale120={sc}, x={x}"
         return 1
 

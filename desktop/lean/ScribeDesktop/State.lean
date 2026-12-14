@@ -412,7 +412,17 @@ The host divides by its own `wpe_scale` and zooms the page by `scale120`, so it 
 relative to the stage origin (right of the `sbDevW`-wide native sidebar), not logical px. -/
 def webStagePointDev (scale120 : Nat) (sbDevW : Nat) (x y : Int) : Int × Int :=
   let sc : Int := (max 1 scale120 : Nat)
-  (max 0 (x * sc / (64 * 120) - (sbDevW : Int)), max 0 (y * sc / (64 * 120)))
+  -- Quantize once to the nearest physical pixel. Truncating here systematically
+  -- shifts fractional positions up/left before WebKit computes DOM coordinates.
+  -- Keep signed coordinates for selection autoscroll outside the viewport.
+  ((x * sc + 3840) / (64 * 120) - (sbDevW : Int), (y * sc + 3840) / (64 * 120))
+
+/-- The projection is within half a device pixel, including outside a captured stage. -/
+theorem stage_rounding_bound (x : Int) (sc sb : Nat) :
+    let device := (webStagePointDev sc sb x 0).1 + sb
+    (device * 7680 - x * (max 1 sc : Nat)).natAbs ≤ 3840 := by
+  simp only [webStagePointDev]
+  omega
 
 /-- Wayland's implicit grab covers the whole window. Keep its original client surface
     even when subsequent buttons or motion cross the native/WebKit divider. -/
