@@ -232,12 +232,37 @@ function preview(view: EditorView, editing: ReturnType<typeof editingLines>) {
 const decorations = ViewPlugin.fromClass(class {
   editing: ReturnType<typeof editingLines>;
   decorations: ReturnType<typeof preview>;
-  constructor(view: EditorView) {
+  // Revealing a wrapped URL under the pointer moves subsequent lines before
+  // CodeMirror can hit-test them. Freeze the editing lines, not the viewport:
+  // autoscroll still needs decorations for newly visible text.
+  pointer: number | null = null;
+  down = (event: PointerEvent) => {
+    if (event.isPrimary && event.button === 0) this.pointer = event.pointerId;
+  };
+  release = (event: Event) => {
+    if (this.pointer === null || ('pointerId' in event && event.pointerId !== this.pointer)) return;
+    this.pointer = null;
+    // Reconcile even if mouseup itself doesn't change the selection.
+    this.view.dispatch({});
+  };
+  constructor(readonly view: EditorView) {
     this.editing = editingLines(view.state);
     this.decorations = preview(view, this.editing);
+    view.contentDOM.addEventListener('pointerdown', this.down, true);
+    const win = view.contentDOM.ownerDocument.defaultView!;
+    for (const name of ['pointerup', 'pointercancel', 'dragend']) win.addEventListener(name, this.release, true);
+    // Element blur during initial focus transfer must not thaw a new drag.
+    win.addEventListener('blur', this.release);
+  }
+  destroy() {
+    this.view.contentDOM.removeEventListener('pointerdown', this.down, true);
+    const win = this.view.contentDOM.ownerDocument.defaultView!;
+    for (const name of ['pointerup', 'pointercancel', 'dragend']) win.removeEventListener(name, this.release, true);
+    win.removeEventListener('blur', this.release);
   }
   update(update: ViewUpdate) {
-    const next = update.selectionSet || update.docChanged ? editingLines(update.state) : this.editing;
+    if (update.docChanged) this.pointer = null;
+    const next = this.pointer === null ? editingLines(update.state) : this.editing;
     if (update.docChanged || update.viewportChanged || syntaxTree(update.startState) !== syntaxTree(update.state)
       || next.length !== this.editing.length || next.some((r, i) => r.from !== this.editing[i].from || r.to !== this.editing[i].to)) {
       this.editing = next;

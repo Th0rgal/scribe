@@ -937,7 +937,10 @@ export function App() {
 
   function askSelection(prompt: string) {
     setCopilotOpen(true);
-    setSelectionOnly(true);
+    // A slash command has no passage. Don't silently widen the scope of
+    // an existing read-only draft, or of an explicit selection action.
+    if (prompt || copilotRange()?.text.trim()) setSelectionOnly(true);
+    else if (!copilotInput()) setSelectionOnly(false);
     if (copilotBusy()) return setCopilotNotice("Wait for the current reply, then try again.");
     if (!prompt.trim()) {
       requestAnimationFrame(() => copilotInputRef?.focus());
@@ -1046,11 +1049,17 @@ export function App() {
     editorApi?.insert(snippet);
   }
 
+  function closeCopilot() {
+    setCopilotReview(undefined);
+    setCopilotOpen(false);
+    if (canvasView() === 'note' && mode() === 'edit') editorApi?.focus();
+  }
+
   function toggleCopilot() {
-    if (focusMode()) { toggleFocus(); setCopilotOpen(false); }
-    const next = !copilotOpen();
-    setCopilotOpen(next);
-    if (next) requestAnimationFrame(() => copilotInputRef?.focus());
+    if (copilotOpen() && !focusMode()) return closeCopilot();
+    if (focusMode()) toggleFocus();
+    setCopilotOpen(true);
+    requestAnimationFrame(() => copilotInputRef?.focus());
   }
 
   async function applySpeakerLabel() {
@@ -1184,6 +1193,12 @@ export function App() {
     onCleanup(() => window.removeEventListener('keydown', focusShortcut, true));
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
+      if (e.key === 'Escape' && e.target instanceof Element && e.target.closest('.copilot-pane')) {
+        e.preventDefault();
+        if (copilotReview()) { setCopilotReview(undefined); copilotInputRef?.focus(); }
+        else closeCopilot();
+        return;
+      }
       if (e.key === 'Escape' && options?.open) { options.open = false; return; }
       if (e.key === 'Escape' && focusMode() && !searchOpen()) {
         e.preventDefault(); toggleFocus(); return;
@@ -1967,7 +1982,7 @@ export function App() {
               <Show when={copilotUndo()?.path === currentPath() && !viewingPhoneLive()}>
                 <button disabled={copilotBusy()} onClick={undoCopilotEdit} title="Undo last tool edit">Undo tool edit</button>
               </Show>
-              <button aria-label="Close Copilot" onClick={() => { setCopilotReview(undefined); setCopilotOpen(false); }}>✕</button>
+              <button aria-label="Close Copilot" onClick={closeCopilot}>✕</button>
             </div>
           </div>
           <div class="copilot-messages" ref={copilotMessagesRef}>
