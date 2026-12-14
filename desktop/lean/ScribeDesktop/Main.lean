@@ -347,6 +347,7 @@ structure LiveApp where
   focusSidebar : Option Bool := none
   webCursorShape : UInt32 := 1
   webImeCaret : Option Rect := none
+  nativeImeField : Option Rect := none
   webImeSession : Nat := 0
   lastStageDevSize : Nat × Nat × Nat := (0, 0, 120)
   cachedRows : Array SidebarRow := #[]
@@ -415,6 +416,9 @@ private def nextHeldMods (mods : UInt32) (sym : UInt32) (state : KeyState) : UIn
 private def enqueueJs (a : LiveApp) (js : String) : LiveApp :=
   { a with pendingWeb := a.pendingWeb ++ [.execJs js] }
 
+private def focusWebCommand (a : LiveApp) (js : String) : LiveApp :=
+  enqueueJs { a with ui := { a.ui with webFocused := true } } js
+
 private def enqueueWebInput (a : LiveApp) (ev : WebView.InputEvent) : LiveApp :=
   { a with pendingWeb := a.pendingWeb ++ [.sendInput ev] }
 
@@ -423,7 +427,8 @@ private def enqueueBg (a : LiveApp) (c : BgCommand) : LiveApp :=
 
 private def syncThemeToWeb (a : LiveApp) : LiveApp :=
   let tStr := if a.ui.theme.isDark then "dark" else "light"
-  enqueueJs a s!"window.__SCRIBE_SET_THEME__ && window.__SCRIBE_SET_THEME__(\"{tStr}\");"
+  let cmd := WebCommand.execJs s!"window.__SCRIBE_SET_THEME__ && window.__SCRIBE_SET_THEME__(\"{tStr}\");"
+  { a with pendingWeb := a.pendingWeb ++ [cmd] }
 
 private def openNodeInWeb (a : LiveApp) (relPath : String) : LiveApp :=
   let kindStr :=
@@ -458,15 +463,15 @@ private def executePaletteChoice (a0 : LiveApp) (it : PaletteItem) : LiveApp :=
     let s1 := reduce a.ui (.selectTreeItem rel false false)
     openNodeInWeb (refreshCaches { a with ui := s1 }) rel
   else if it.id == "cmd:newNote" then
-    enqueueJs a s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral a.ui.activeFolder});"
+    focusWebCommand a s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral a.ui.activeFolder});"
   else if it.id == "cmd:newRecording" then
-    enqueueJs a s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral a.ui.activeFolder});"
+    focusWebCommand a s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral a.ui.activeFolder});"
   else if it.id == "cmd:newFolder" then
     refreshCaches { a with ui := reduce a.ui (.startInlineNewFolder a.ui.activeFolder) }
   else if it.id == "cmd:toggleMode" then
-    enqueueJs a "window.__SCRIBE_TOGGLE_MODE__ && window.__SCRIBE_TOGGLE_MODE__();"
+    focusWebCommand a "window.__SCRIBE_TOGGLE_MODE__ && window.__SCRIBE_TOGGLE_MODE__();"
   else if it.id == "cmd:toggleCopilot" then
-    enqueueJs a "window.__SCRIBE_TOGGLE_COPILOT__ && window.__SCRIBE_TOGGLE_COPILOT__();"
+    focusWebCommand a "window.__SCRIBE_TOGGLE_COPILOT__ && window.__SCRIBE_TOGGLE_COPILOT__();"
   else if it.id == "cmd:sync" then
     enqueueBg (refreshCaches { a with ui := { a.ui with syncBusy := true, syncStatusText := "Syncing Hindsight…" } }) .triggerSync
   else if it.id == "cmd:toggleTheme" then
@@ -554,7 +559,19 @@ private def replayHover (a : LiveApp) (sc sb : Nat) : LiveApp := Id.run do
       a.pointerLogX < (st.shellLayout.effectiveSidebarWidthPx : Int) then return a
   return stageMove a sc sb x y
 
-private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
+/-- Wayland counts bytes; the native controls store Unicode scalar offsets. Never
+    split a scalar if an IME supplied an incomplete byte range. -/
+private def dropImeBytes (chars : List Char) (bytes : Nat) : List Char :=
+  match chars with
+  | [] => []
+  | c :: rest => if c.utf8Size > bytes then chars else dropImeBytes rest (bytes - c.utf8Size)
+
+private def imeDelete (text : String) (cursor before after : Nat) : String × Nat :=
+  let chars := text.toList
+  let left := dropImeBytes (chars.take cursor).reverse before
+  (String.ofList (left.reverse ++ dropImeBytes (chars.drop cursor) after), left.length)
+
+private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
     LiveApp × Damage :=
   let vp := rt.viewportDeviceRect
   let st := a.ui
@@ -576,7 +593,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
 
   | .windowFocus f =>
     let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none, committedSyms := [] }
-    let a1 := enqueueWebInput { a0 with windowActive := f } (.focus f)
+    let a1 := { a0 with windowActive := f }
     (replayHover a1 sc sbDevW, some vp)
 
   | .resize _ _ | .scale _ =>
@@ -608,7 +625,7 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       let dmg : Damage := if hov != st.hoveredHitId then some vp else none
       let a1 := { a0 with ui := { st with hoveredHitId := hov } }
       let crossed := a.pointerLogX >= sbLogW && lx < sbLogW
-      (if crossed then enqueueWebInput a1 (.scroll 0 0 0 5) else a1, dmg)
+      (if crossed then stageMove (enqueueWebInput a1 (.scroll 0 0 0 5)) sc sbDevW x y else a1, dmg)
     else
       let a1 := stageMove { a0 with ui := { st with hoveredHitId := none } } sc sbDevW x y
       (a1, if st.hoveredHitId.isSome then some vp else none)
@@ -692,14 +709,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
           if hid == topbarToggleHitId then
             (refreshCaches { a0 with ui := reduce st .toggleSidebar }, some vp)
           else if hid == topbarBackHitId then
-            (enqueueJs a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(-1);", some vp)
+            (focusWebCommand a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(-1);", some vp)
           else if hid == topbarForwardHitId then
-            (enqueueJs a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(1);", some vp)
+            (focusWebCommand a0 "window.__SCRIBE_NAV_HISTORY__ && window.__SCRIBE_NAV_HISTORY__(1);", some vp)
           else if hid == topbarSearchHitId then
             (refreshCaches { a0 with ui := reduce st .openPalette }, some vp)
           else if hid == topbarNewHitId then
-            (enqueueJs a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
-          else if hid >= rowPlusHitBase + sidebarRowHitBase then
+            (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
+          else if hid >= rowPlusHitBase + sidebarRowHitBase && hid < rowDisclosureHitBase + sidebarRowHitBase then
             let rIdx := hid - (rowPlusHitBase + sidebarRowHitBase)
             match a0.cachedRows[rIdx]? with
             | some row =>
@@ -723,11 +740,11 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
             match a0.cachedRows[rIdx]? with
             | some row =>
               if row.id == rowIdNewNote then
-                (enqueueJs a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
+                (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
               else if row.id == rowIdNewRecording then
-                (enqueueJs a0 s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral st.activeFolder});", some vp)
+                (focusWebCommand a0 s!"window.__SCRIBE_NEW_RECORDING__ && window.__SCRIBE_NEW_RECORDING__({jsStringLiteral st.activeFolder});", some vp)
               else if row.id == rowIdPhoneLive then
-                (enqueueJs a0 "window.__SCRIBE_OPEN_PHONE_LIVE__ && window.__SCRIBE_OPEN_PHONE_LIVE__();", some vp)
+                (focusWebCommand a0 "window.__SCRIBE_OPEN_PHONE_LIVE__ && window.__SCRIBE_OPEN_PHONE_LIVE__();", some vp)
               else if row.id == rowIdSectionNotes then
                 (refreshCaches { a0 with ui := { st with activeFolder := "" } }, some vp)
               else if row.id == rowIdFooterSync then
@@ -816,11 +833,14 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
 
   | .imeBatch delBefore delAfter commit pre cb ce =>
     if let some ir := st.inlineRename then
-      let ir1 := if commit.isEmpty then ir else ir.insertText commit
+      let (text, cursor) := imeDelete ir.text ir.cursor delBefore delAfter
+      let ir1 := ({ ir with text, cursor } : InlineRenameState).insertText commit
       let ir2 := ir1.setPreedit pre
       (refreshCaches { a with ui := { st with inlineRename := some ir2 } }, some vp)
     else if st.kitPalette.isOpen then
-      let p1 := if commit.isEmpty then st.kitPalette else st.kitPalette.insertText commit
+      let p := st.kitPalette
+      let (query, _) := imeDelete p.query p.query.length delBefore delAfter
+      let p1 := ({ p with query } : PaletteState).insertText commit
       let p2 := p1.setPreedit pre
       (refreshCaches { a with ui := { st with kitPalette := p2 } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome then
@@ -886,11 +906,29 @@ private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : 
       else if !st.webFocused && (sym == 0xffff || (primary && sym == 0xff08)) && !st.selection.selected.isEmpty then
         let targets := st.selection.selected
         (enqueueBg (refreshCaches { a0 with ui := reduce st .clearSelection }) (.deletePaths targets), some vp)
-      -- 5. Forward to WPE editorial canvas (`Cmd+N`, `Cmd+/`, `Cmd+K` Copilot, typing in Markdown editor)
+      -- A native selection must not send typing, arrows or undo to the previous note.
+      -- Only application shortcuts may transfer keyboard ownership to the web UI.
+      else if !st.webFocused && !(primary && ([0x2f, 0x6b, 0x66, 0x6e, 0x72, 0x69] : List UInt32).contains lower) &&
+          !(primary && shift && lower == 0x64) then (a0, none)
       else
         (enqueueWebInput { a0 with ui := { st with webFocused := true } } (.keysym sym true (wpeMods effMods)), none)
 
   | _ => (a, none)
+
+private def ownsWebFocus (a : LiveApp) : Bool :=
+  a.windowActive && a.ui.webFocused && !a.ui.kitPalette.isOpen &&
+    a.ui.inlineRename.isNone && a.ui.kitContextMenu.isNone
+
+/-- Keep the WPE view and keyboard routing in sync. Focus must precede the
+    click or shortcut that transfers ownership, even in a batched event pump. -/
+private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
+    LiveApp × Damage :=
+  let (next, dmg) := routeEvent rt a ev
+  if ownsWebFocus a == ownsWebFocus next then (next, dmg)
+  else if ownsWebFocus next then
+    let cmds := a.pendingWeb ++ [.sendInput (.focus true)] ++ next.pendingWeb.drop a.pendingWeb.length
+    ({ next with pendingWeb := cmds }, dmg)
+  else (enqueueWebInput next (.focus false), dmg)
 
 private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
   match LeanUI.Json.parse raw with
@@ -1010,7 +1048,7 @@ def runSelfTest : IO UInt32 := do
 
   -- Replay the reducer, including motion over the native divider and an orphaned release.
   let input := fun (app : LiveApp) ev => (handleEvent { app } app ev).1
-  let down := input {} (.pointerButton (500*64) 640 0x110 true)
+  let down := input { ui := { webFocused := true } } (.pointerButton (500*64) 640 0x110 true)
   let drag := input down (.pointerMove 64 640)
   let up := input drag (.pointerButton 64 640 0x110 false)
   let lost := input drag (.windowFocus false)
@@ -1047,6 +1085,33 @@ def runSelfTest : IO UInt32 := do
       [.sendInput (.imeCommit 0 0 "'") , .sendInput (.imePreedit "" 0 0)] => true
     | _, _, _ => false) do
     IO.eprintln "FAIL: duplicate layout keysym or missing composed ASCII"
+    return 1
+  let palette := input editing (.key 0x66 9 .pressed)
+  let dismissed := input palette (.key 0xff1b 0 .pressed)
+  unless (match dismissed.pendingWeb with
+    | [.sendInput (.focus false), .sendInput (.focus true)] => true
+    | _ => false) do
+    IO.eprintln "FAIL: palette did not return WPE focus"
+    return 1
+  let sidebar := refreshCaches { editing with ui := { st0 with webFocused := true } }
+  let clickHit := fun hid => (handleEvent { app := sidebar, hitRegions := [(hid, ⟨0, 0, 6400, 6400⟩)] }
+    sidebar (.pointerButton 640 640 0x110 true)).1
+  let some row := rows.find? (·.id == st0.activePath) | return 1
+  let selected := clickHit row.widgetId
+  let some folder := rows.find? (·.id == "Research") | return 1
+  let collapsed := clickHit (rowDisclosureHitBase + folder.widgetId)
+  unless !selected.ui.webFocused && (input selected (.key 97 0 .pressed)).pendingWeb.length == selected.pendingWeb.length &&
+      (input selected (.key 0xffbf 0 .pressed)).ui.inlineRename.isSome &&
+      (input selected (.key 0xffff 0 .pressed)).pendingBg.length == 1 &&
+      (input selected (.key 0x78 2 .pressed)).ui.selection.isCut row.id &&
+      !collapsed.ui.expandedFolders.contains folder.id do
+    IO.eprintln "FAIL: sidebar disclosure or selected note keyboard ownership"
+    return 1
+  let native := input {} (.key 97 0 .pressed)
+  let shortcut := input {} (.key 0x6b 8 .pressed)
+  unless native.pendingWeb.isEmpty && !native.ui.webFocused && shortcut.ui.webFocused &&
+      imeDelete "aé東京" 2 2 3 == ("a京", 1) && imeDelete "é" 1 1 0 == ("é", 1) do
+    IO.eprintln "FAIL: sidebar keyboard isolation or byte-counted IME replacement"
     return 1
   let tiny := input {} (.scroll (500*64) 640 1 (-1))
   let endFlick := input (input tiny (.scroll (500*64) 640 1 (-1))) (.scrollStop true)
@@ -1310,6 +1375,7 @@ def main (args : List String) : IO UInt32 := do
   let topFolders := (initTree.filter (·.kind == NoteNodeKind.folder)).take 4 |>.map (·.relPath)
   let firstLeaf := (collectAllLeaves initTree).head?.map (·.relPath) |>.getD ""
   let initUi : ScribeState := {
+    webFocused := true
     theme := mode
     notesRootLabel := notesDir.toString
     tree := initTree
@@ -1397,6 +1463,20 @@ def main (args : List String) : IO UInt32 := do
           -- A new web frame only repaints the stage: the sidebar stays as it was.
           let mut webDirty := false
           let nowMs ← IO.monoMsNow
+
+          -- Hit regions reflect the last presented layout, including scroll and resize.
+          -- Anchor native IME candidates to the actual field, not a fixed window point.
+          let fieldId := if app.ui.kitPalette.isOpen then some paletteCardHitId else
+            app.ui.inlineRename.bind fun ir => (app.cachedRows.find? (·.id == ir.rowId)).map (·.widgetId)
+          let field := fieldId.bind fun id => (rt.hitRegions.find? (·.1 == id)).map fun (_, r) =>
+            (⟨r.x / 64, r.y / 64, max 1 (r.w / 64), min 46 (max 1 (r.h / 64))⟩ : Rect)
+          app := { app with nativeImeField := field }
+          if let some (x, y) := app.pointerSub then
+            if app.grab.isNone && app.pointerLogX < (app.ui.shellLayout.effectiveSidebarWidthPx : Int) then
+              let hover := hitTest rt.hitRegions x y
+              if hover != app.ui.hoveredHitId then
+                app := { app with ui := { app.ui with hoveredHitId := hover } }
+                dirty := true
 
           -- 1. Keep WPE viewport synced to `(devW - sbDevW, devH, scale120)`
           let sc := max 1 rt.wayland.scale120
@@ -1559,8 +1639,9 @@ def main (args : List String) : IO UInt32 := do
           else
             some a.webCursorShape)
         (externalTextFocus := fun a =>
-          if a.ui.inlineRename.isSome then some ⟨16, 120, 180, 24⟩
-          else if a.ui.kitPalette.isOpen then some ⟨360, 110, 240, 28⟩
+          if a.ui.inlineRename.isSome || a.ui.kitPalette.isOpen then
+            -- Keep text ownership during the first frame, before layout has hit regions.
+            some (a.nativeImeField.getD ⟨max 0 a.pointerLogX, max 0 a.pointerLogY, 1, 1⟩)
           else if a.ui.webFocused then
             a.webImeCaret.map fun r =>
               { r with x := r.x + (a.ui.shellLayout.effectiveSidebarWidthPx : Int) }
