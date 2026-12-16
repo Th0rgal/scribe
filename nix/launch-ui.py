@@ -17,12 +17,16 @@ shell = sys.argv[1:]
 
 
 def current_ui():
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=0.15)
     try:
         conn.request('GET', '/')
         response = conn.getresponse()
         index = (root / 'index.html').read_bytes()
         return response.status == 200 and response.read(len(index) + 1) == index
+    except (OSError, http.client.HTTPException):
+        # A busy or restarting daemon can still own the API. Serve our
+        # editor locally instead of aborting startup or opening another DB.
+        return False
     finally:
         conn.close()
 
