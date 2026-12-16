@@ -197,6 +197,14 @@ export function App() {
   // load/save so keystrokes never re-render Solid state or the preview.
   let editorApi: MarkdownEditorApi | undefined;
   let pendingSavePath: string | null = null;
+  let saving: Promise<void> | undefined;
+  let diskMarkdown = "";
+  let revision = 0;
+  let navigation = 0;
+  const deleting = new Set<string>();
+  const [saveWarning, setSaveWarning] = createSignal("");
+  const under = (path: string | null | undefined, root: string) => path === root || path?.startsWith(`${root}/`);
+  const isDeleting = (path: string) => [...deleting].some(root => under(path, root));
   let copilotInputRef: HTMLInputElement | undefined;
   let copilotMessagesRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
@@ -481,14 +489,17 @@ export function App() {
     setActiveFolder(relPath);
   }
 
-    async function fetchNotes(q = query()) {
+  let treeRequest = 0;
+  async function fetchNotes(q = query(), autoOpen = true) {
+    const request = ++treeRequest;
     try {
       const res = await fetch(`/api/tree?q=${encodeURIComponent(q)}`);
       if (!res.ok) return;
       const data = await res.json();
+      if (request !== treeRequest) return;
       const nodes: TreeNode[] = data.nodes || [];
       setTreeNodes(nodes);
-      if (!currentPath() && !selectedFile()) {
+      if (autoOpen && !currentPath() && !selectedFile()) {
         const requestedOpen = new URLSearchParams(window.location.search).get("open");
         if (requestedOpen) {
           await openNote(requestedOpen);
@@ -497,6 +508,7 @@ export function App() {
           if (first) openNote(first.rel_path);
         }
       }
+      return nodes;
     } catch {
       // offline
     }
@@ -552,22 +564,34 @@ export function App() {
     setTimeout(pollPhoneLive, 350);
   }
 
+  function loadDocument(note: { rel_path: string; markdown: string; is_voice?: boolean; audio_rel_path?: string }) {
+    const sameNote = currentPath() === note.rel_path;
+    diskMarkdown = note.markdown || "";
+    setSaveWarning("");
+    setCurrentPath(note.rel_path);
+    setCurrentIsVoice(Boolean(note.is_voice));
+    setMarkdown(diskMarkdown);
+    editorApi?.load(diskMarkdown, sameNote);
+    setAudioPath(note.audio_rel_path || null);
+  }
+
+  const readNote = (path: string) => fetch(`/api/note?path=${encodeURIComponent(path)}`, { cache: "no-store" });
+
   async function openNote(relPath: string, recordHistory = true) {
-    // Persist edits to the note we are leaving before the editor is reused
-    // (awaited so a reload of the same note can't read stale content).
+    const request = ++navigation;
     await flushSave();
+    if (request !== navigation || pendingSavePath || isDeleting(relPath)) return;
+    if (saveWarning() && !window.confirm(`${saveWarning()} Discard unsaved edits?`)) return;
+    const before = revision;
+    const res = await readNote(relPath);
+    if (!res.ok) return;
+    const note = await res.json();
+    if (request !== navigation || before !== revision || isDeleting(relPath)) return;
     setViewingPhoneLive(false);
     setSelectedFile(null);
     setCanvasView("note");
-    const res = await fetch(`/api/note?path=${encodeURIComponent(relPath)}`);
-    if (!res.ok) return;
-    const note = await res.json();
-    const sameNote = currentPath() === note.rel_path;
-    setCurrentPath(note.rel_path);
-    setCurrentIsVoice(Boolean(note.is_voice));
-    setMarkdown(note.markdown || "");
-    editorApi?.load(note.markdown || "", sameNote);
-    setAudioPath(note.audio_rel_path || null);
+    revision++;
+    loadDocument(note);
     setRelabelSource(null);
     const parentDir = relPath.includes("/") ? relPath.slice(0, relPath.lastIndexOf("/")) : "";
     setActiveFolder(parentDir);
@@ -575,6 +599,7 @@ export function App() {
   }
 
   async function openFile(node: TreeNode, recordHistory = true) {
+    navigation++;
     setViewingPhoneLive(false);
     setSelectedFile(node);
     setCanvasView("file");
@@ -666,6 +691,7 @@ export function App() {
   function scheduleSave() {
     const p = currentPath();
     if (!p) return;
+    revision++;
     pendingSavePath = p;
     clearTimeout(saveTimer);
     saveTimer = window.setTimeout(flushSave, 450);
@@ -676,11 +702,14 @@ export function App() {
     clearTimeout(saveTimer);
     saveTimer = undefined;
     const p = pendingSavePath;
-    if (!p || !editorApi) return Promise.resolve();
+    if (!p || !editorApi || currentPath() !== p) return saving ?? Promise.resolve();
     pendingSavePath = null;
     const md = editorApi.getDoc();
-    if (currentPath() === p) setMarkdown(md);
-    return saveNote(p, md);
+    setMarkdown(md);
+    // Serialize writes, including blur + navigation while a debounce is already in flight.
+    const write = (saving ?? Promise.resolve()).then(() => saveNote(p, md));
+    saving = write;
+    return write.finally(() => { if (saving === write) saving = undefined; });
   }
 
   // Any switch to preview (toolbar, shortcut, phone live…) renders the latest text.
@@ -717,21 +746,33 @@ export function App() {
   async function saveNote(relPath: string, md: string) {
     setSyncText("○ Syncing to thomas/scribe...");
     try {
+      // POST can create files. Never send a deferred write to a vanished or
+      // externally replaced note, even if the native sync poll hasn't fired yet.
+      if (isDeleting(relPath) || currentPath() !== relPath) return;
+      const existing = await readNote(relPath);
+      if (existing.status === 404 || (existing.ok && (await existing.json()).markdown !== diskMarkdown)) {
+        setSaveWarning("Note deleted or changed on disk. Copy your edits before leaving.");
+        return;
+      }
+      if (!existing.ok) throw new Error("Cannot verify note");
+      if (isDeleting(relPath) || currentPath() !== relPath) return;
       const res = await fetch("/api/note", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rel_path: relPath, markdown: md }),
+        body: JSON.stringify({ rel_path: relPath, markdown: md, expected_markdown: diskMarkdown }),
       });
       if (res.ok) {
         const note = await res.json();
+        diskMarkdown = md;
+        setSaveWarning("");
         setSyncText("● Saved · syncing to thomas/scribe");
         // Update just this row (title/preview) instead of reloading the whole tree.
         setTreeNodes((prev) => patchTreeNote(prev, { ...note, type: "note", name: note.rel_path.split("/").pop() }));
       } else {
-        setSyncText("✕ Save failed");
+        setSaveWarning("Save failed. Copy your edits before leaving.");
       }
     } catch {
-      setSyncText("✕ Save failed (offline)");
+      setSaveWarning("Save failed (offline). Copy your edits before leaving.");
     }
   }
 
@@ -757,47 +798,84 @@ export function App() {
     if (res.ok) {
       const d = await res.json();
       setSyncText(`● ${d.bank}/${d.folder} (↑${d.synced} ↓${d.pulled ?? 0})`);
-      fetchNotes();
+      postToNativeShell({ command: "vault_changed" });
+      await refreshVault();
     }
   }
 
-  async function deleteNoteByPath(relPath: string) {
-    discardPendingSave(relPath);
-    await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
-    if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
+  function closeDeletedPath(root: string) {
+    discardPendingSave(root);
+    if (under(currentPath(), root)) {
+      revision++;
+      setSaveWarning("");
       setCurrentPath(null);
       setCurrentIsVoice(false);
       setMarkdown("");
       editorApi?.load("");
       setAudioPath(null);
     }
-    if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
+    if (under(selectedFile()?.rel_path, root)) {
       setSelectedFile(null);
+      setCanvasView("note");
     }
-    if (activeFolder() === relPath) setActiveFolder("");
-    await fetchNotes();
+    if (under(activeFolder(), root)) setActiveFolder("");
+  }
+
+  async function refreshVault() {
+    // A filtered tree cannot establish deletion. Read the actual path and
+    // never call openNote (which flushes edits and switches views) from sync.
+    const path = currentPath();
+    const before = revision;
+    const nav = navigation;
+    const dirty = () => pendingSavePath || saving || saveWarning();
+    const wasDirty = dirty();
+    const file = selectedFile();
+    const q = query();
+    const nodes = await fetchNotes(q, false);
+    if (!nodes || nav !== navigation) return;
+    if (!q && file && file === selectedFile() && !allItems().some(n => n.rel_path === file.rel_path)) {
+      closeDeletedPath(file.rel_path);
+    }
+    if (!path || wasDirty || dirty() || isDeleting(path)) return;
+    const request = treeRequest;
+    try {
+      const res = await readNote(path);
+      const note = res.ok ? await res.json() : null;
+      if (request !== treeRequest || before !== revision || nav !== navigation ||
+          path !== currentPath() || dirty() || isDeleting(path)) return;
+      if (res.status === 404) closeDeletedPath(path);
+      else if (note?.rel_path === path) loadDocument(note);
+    } catch { /* Offline is not deletion. */ }
+  }
+
+  function deleteNoteByPath(relPath: string) {
+    return deleteSelectedPaths([relPath]);
   }
 
   async function deleteSelectedPaths(paths: string[]) {
-    if (paths.length === 0) return;
-    for (const relPath of paths) {
-      discardPendingSave(relPath);
-      await fetch(`/api/path?path=${encodeURIComponent(relPath)}`, { method: "DELETE" });
-      if (currentPath() === relPath || (currentPath() || "").startsWith(`${relPath}/`)) {
-        setCurrentPath(null);
-        setCurrentIsVoice(false);
-        setMarkdown("");
-        editorApi?.load("");
-        setAudioPath(null);
-      }
-      if (selectedFile()?.rel_path === relPath || (selectedFile()?.rel_path || "").startsWith(`${relPath}/`)) {
-        setSelectedFile(null);
-      }
-      if (activeFolder() === relPath) setActiveFolder("");
+    if (!paths.length) return;
+    navigation++;
+    for (const root of paths) {
+      deleting.add(root);
+      discardPendingSave(root);
     }
+    await saving;
+    for (const root of paths) {
+      try {
+        const res = await fetch(`/api/path?path=${encodeURIComponent(root)}`, { method: "DELETE" });
+        if (!res.ok && res.status !== 404) throw new Error("Delete failed");
+        closeDeletedPath(root);
+      } catch {
+        if (under(currentPath(), root)) scheduleSave();
+        setSyncText("✕ Delete failed");
+      } finally {
+        deleting.delete(root);
+      }
+    }
+    postToNativeShell({ command: "vault_changed" });
     setMultiSelected([]);
     setCutTargets((prev) => prev.filter((p) => !paths.includes(p)));
-    await fetchNotes();
+    await fetchNotes(query(), false);
   }
 
   async function movePathsToFolder(paths: string[], destFolder: string) {
@@ -1135,13 +1213,8 @@ export function App() {
       setMode("preview");
     };
     win.__SCRIBE_NAV_HISTORY__ = (delta: -1 | 1) => navigateHistory(delta);
-    win.__SCRIBE_RELOAD_TREE__ = async () => {
-      await fetchNotes(query());
-      const cur = currentPath();
-      if (cur && canvasView() === "note") {
-        await openNote(cur, false);
-      }
-    };
+    win.__SCRIBE_RELOAD_TREE__ = refreshVault;
+    win.__SCRIBE_DELETE_PATHS__ = deleteSelectedPaths;
     win.__SCRIBE_OPEN_PATH__ = async (relPath: string, kind?: "note" | "file") => {
       if (!relPath) return;
       if (kind === "note" || (!kind && relPath.toLowerCase().endsWith(".md"))) {
@@ -1646,6 +1719,7 @@ export function App() {
                 <button onClick={() => { openSearchOverlay(); setSearchQuery(currentPath()?.split('/').slice(0,-1).join('/') || ''); }}>
                   {currentPath()?.split('/').at(-2) || 'Notes'}
                 </button><span>/</span><strong>{title()}</strong>
+                <Show when={saveWarning()}><span role="alert" title={saveWarning()}>{saveWarning()}</span></Show>
               </nav>
             </Show>
           </div>

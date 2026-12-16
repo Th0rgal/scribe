@@ -67,7 +67,8 @@ let
     pyproject = true;
     src = ../desktop/daemon;
     nativeBuildInputs = [ python3.pkgs.setuptools ];
-    doCheck = false;
+    nativeCheckInputs = [ python3.pkgs.pytestCheckHook ];
+    enabledTestPaths = [ "tests" ];
   };
 
   scribeShell = stdenv.mkDerivation {

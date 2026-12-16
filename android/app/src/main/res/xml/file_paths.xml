@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <external-path name="documents_orbvoice" path="Documents/OrbVoice/" />
-    <external-files-path name="app_notes" path="OrbVoice/" />
-    <files-path name="internal_notes" path="OrbVoice/" />
+    <external-path name="documents_scribe" path="Documents/Scribe/" />
+    <external-path name="documents_legacy" path="Documents/OrbVoice/" />
+    <external-files-path name="app_notes" path="Scribe/" />
+    <files-path name="internal_notes" path="Scribe/" />
 </paths>

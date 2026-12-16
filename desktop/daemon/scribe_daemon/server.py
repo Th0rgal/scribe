@@ -20,13 +20,9 @@ from .store import NoteStore
 
 
 def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, recorder: DesktopRecorder):
-    def _bg_sync(rel_path: str, title: str, markdown: str, is_voice: bool) -> None:
-        try:
-            res = syncer.sync_note(rel_path, title, markdown, is_voice=is_voice)
-            if res.get("status") == "synced":
-                store.mark_synced(rel_path, res["content_hash"], res["document_id"], res["synced_at"])
-        except Exception:
-            pass
+    def _bg_sync(rel_path: str) -> None:
+        # Never upload a snapshot captured before a delete, rename, or newer edit.
+        syncer.sync_all(store, only=rel_path)
 
     # Editor autosaves arrive every few hundred ms while typing; push to
     # Hindsight only once the note has been quiet for a few seconds instead of
@@ -35,12 +31,12 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
     pending_lock = threading.Lock()
     pending_timers: dict[str, threading.Timer] = {}
 
-    def _schedule_sync(rel_path: str, title: str, markdown: str, is_voice: bool) -> None:
+    def _schedule_sync(rel_path: str) -> None:
         def fire() -> None:
             with pending_lock:
                 if pending_timers.get(rel_path) is timer:
                     del pending_timers[rel_path]
-            _bg_sync(rel_path, title, markdown, is_voice)
+            _bg_sync(rel_path)
 
         timer = threading.Timer(sync_debounce_s, fire)
         timer.daemon = True
@@ -197,7 +193,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                 )
                 threading.Thread(
                     target=_bg_sync,
-                    args=(note["rel_path"], note["title"], note["markdown"], note["is_voice"]),
+                    args=(note["rel_path"],),
                     daemon=True,
                 ).start()
                 self._send_json(note, 201)
@@ -222,8 +218,16 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
             if parsed.path == "/api/note":
                 rel = body.get("rel_path", "")
                 md = body.get("markdown", "")
-                note = store.write_note(rel, md)
-                _schedule_sync(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
+                try:
+                    with store.lock:
+                        if 'expected_markdown' in body and store.read_note(rel)['markdown'] != body['expected_markdown']:
+                            self._send_json({'error': 'Note changed on disk'}, 409)
+                            return
+                        note = store.write_note(rel, md)
+                except FileNotFoundError:
+                    self._send_json({'error': 'Note was deleted or moved'}, 409)
+                    return
+                _schedule_sync(note["rel_path"])
                 self._send_json(note)
                 return
 
@@ -322,7 +326,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     # Auto-wake Scribe on USB-connected phone and retry
                     try:
                         subprocess.run(["adb", "forward", "tcp:47922", "tcp:47922"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-                        subprocess.run(["adb", "shell", "am", "start", "-n", "md.th0rgal.orbvoice/.MainActivity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, check=False)
+                        subprocess.run(["adb", "shell", "am", "start", "-n", "md.th0rgal.scribe/.MainActivity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, check=False)
                         time.sleep(1.2)
                         self._send_json(_send_ctrl())
                     except Exception as exc:
@@ -370,7 +374,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     note = store.write_note(rel, md)
                     threading.Thread(
                         target=_bg_sync,
-                        args=(note["rel_path"], note["title"], note["markdown"], True),
+                        args=(note["rel_path"],),
                         daemon=True,
                     ).start()
                     self._send_json(note)
@@ -408,12 +412,15 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
             if parsed.path == "/api/note":
                 rel = (qs.get("path") or [""])[0]
                 store.delete_note(rel)
+                _schedule_sync(rel)
                 self._send_json({"deleted": rel})
                 return
             if parsed.path == "/api/path":
                 rel = (qs.get("path") or [""])[0]
                 try:
                     store.delete_path(rel)
+                    if rel.endswith('.md'):
+                        _schedule_sync(rel)
                     self._send_json({"deleted": rel})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 400)

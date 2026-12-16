@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sys
+import re
 import threading
 import urllib.parse
 import urllib.request
@@ -141,6 +141,15 @@ class HindsightNoteSyncer:
         )
         with urllib.request.urlopen(req, timeout=180) as resp:
             body = self._parse_mcp_response(resp.read().decode("utf-8"))
+        result = body.get('result')
+        if body.get('error') or not isinstance(result, dict) or result.get('isError'):
+            raise RuntimeError('Hindsight rejected sync_retain')
+        for part in result.get('content', []):
+            text = part.get('text', '').strip()
+            if text.startswith('{'):
+                value = json.loads(text)
+                if value.get('error') or value.get('success') is False or value.get('status') == 'error':
+                    raise RuntimeError('Hindsight failed to retain note')
         return {
             "status": "synced",
             "bank_id": self.bank_id,
@@ -170,14 +179,16 @@ class HindsightNoteSyncer:
                 f"?q={q_param}&limit={page_size}&offset={offset}"
             )
             req = urllib.request.Request(url, headers=self._headers(token), method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-            except Exception as exc:
-                print(f"[scribe-sync] list_remote_notes failed at offset={offset}: {exc}", file=sys.stderr, flush=True)
-                break
-            items = data.get("items") or data.get("documents") or (data if isinstance(data, list) else [])
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+            items = data if isinstance(data, list) else data.get('items', data.get('documents'))
+            if not isinstance(items, list):
+                raise ValueError('Invalid remote inventory')
+            if items and all((i.get('id') or i.get('document_id')) in seen for i in items):
+                raise ValueError('Repeated inventory page')
             if not items:
+                if isinstance(data, dict) and offset < (data.get('total') or 0):
+                    raise ValueError('Incomplete remote inventory')
                 break
             for item in items:
                 doc_id = str(item.get("id") or item.get("document_id") or "")
@@ -189,7 +200,7 @@ class HindsightNoteSyncer:
                     out.append({"document_id": doc_id, "rel_path": rel, "raw": item})
             total = data.get("total") if isinstance(data, dict) else None
             offset += len(items)
-            if len(items) < page_size or (isinstance(total, int) and offset >= total):
+            if isinstance(total, int) and offset >= total:
                 break
         return out
 
@@ -200,79 +211,101 @@ class HindsightNoteSyncer:
         encoded_doc = self._quote_doc_path(doc_id)
         url = f"{self.api_url}/v1/default/banks/{urllib.parse.quote(self.bank_id)}/documents/{encoded_doc}"
         req = urllib.request.Request(url, headers=self._headers(token), method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            print(f"[scribe-sync] fetch_remote_markdown({doc_id}) failed: {exc}", file=sys.stderr, flush=True)
-            return None
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
         return data.get("original_text") or data.get("content") or data.get("text")
 
-    def pull_notes(self, store: Any) -> dict[str, Any]:
-        """Pull newer or missing `scribe/*` notes from Hindsight `thomas` bank into local store."""
-        if not resolve_hindsight_token():
-            return {"pulled": 0, "bank": self.bank_id, "folder": self.folder_prefix, "status": "unconfigured"}
-        pulled = 0
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for item in self.list_remote_notes():
-            rel = item["rel_path"]
-            doc_id = item["document_id"]
-            remote_md = self.fetch_remote_markdown(doc_id)
-            if not remote_md or not remote_md.strip():
-                continue
-            remote_hash = self.content_hash(remote_md)
+    def _reconcile(self, store: Any, rel: str, item: Optional[dict]) -> str:
+        doc = self.document_id_for(rel)
+        remote = None
+        if item:
+            if item["document_id"] != doc:
+                return "conflicts"
+            # The inventory carries SHA-256 of original_text. Only skip GET
+            # when both replicas still match the acknowledged revision.
+            indexed = item.get('raw', {}).get('content_hash')
+            if indexed and store.base_hash(rel) == indexed:
+                try:
+                    if store.read_note(rel)['synced']:
+                        return 'unchanged'
+                except FileNotFoundError:
+                    pass
+            remote = self.fetch_remote_markdown(doc)
+            if not remote or not remote.strip():
+                return "errors"
+        digest = self.content_hash(remote) if remote else None
+        marker = re.fullmatch(r"<!-- scribe-deleted-v1:([a-f0-9]{64}) -->", (remote or "").strip())
+        # Never hold the store lock over HTTP. Re-read after the fetch, then
+        # compare both sides with their common ancestor before choosing a writer.
+        with store.lock:
             try:
                 local = store.read_note(rel)
-                local_hash = self.content_hash(local["markdown"])
-                if local_hash == remote_hash:
-                    if not local["synced"]:
-                        store.mark_synced(rel, remote_hash, doc_id, now_iso)
-                    continue
-                # If local has unsynced edits, keep local until pushed
-                if not local["synced"]:
-                    continue
             except FileNotFoundError:
-                pass
-            store.write_note(rel, remote_md)
-            store.mark_synced(rel, remote_hash, doc_id, now_iso)
-            pulled += 1
-        return {"pulled": pulled, "bank": self.bank_id, "folder": self.folder_prefix, "status": "ok"}
+                local = None
+            deleted = store.deleted_hash(rel)
+            base = store.base_hash(rel)
+            if deleted is not None:
+                if local:
+                    return "conflicts"
+                if marker or not remote:
+                    return "unchanged"
+                if digest != deleted:
+                    return "conflicts"
+                md = f"<!-- scribe-deleted-v1:{deleted} -->"
+                title, voice = "Deleted note", False
+            elif marker:
+                if not local:
+                    store.record_removed({rel: marker[1]})
+                    return "unchanged"
+                if not local["synced"] or marker[1] != base:
+                    return "conflicts"
+                store.delete_note(rel)
+                return "removed"
+            elif remote and (not local or local["synced"] or local["markdown"] == remote):
+                changed = not local or local["markdown"] != remote
+                if changed:
+                    store.write_note(rel, remote)
+                if changed or base != digest:
+                    store.mark_synced(rel, digest, doc, datetime.now(timezone.utc).isoformat())
+                return "pulled" if changed else "unchanged"
+            elif not local or local["synced"]:
+                return "unchanged"
+            else:
+                md, title, voice = local["markdown"], local["title"], local["is_voice"]
+                if self.is_private(md) or not md.strip():
+                    return "unchanged"
+                if digest != base or md.strip().startswith("<!-- scribe-deleted-v1:"):
+                    return "conflicts"
 
-    def sync_all(self, store: Any) -> dict[str, Any]:
-        """Serialized two-way sync (pull missing/newer remote notes, then push unsynced local notes)."""
-        if not resolve_hindsight_token():
-            res = {
-                "status": "unconfigured",
-                "synced": 0,
-                "pulled": 0,
-                "bank": self.bank_id,
-                "folder": self.folder_prefix,
-            }
-            self.last_sync_status = res
-            return res
+        result = self.sync_note(rel, title, md, voice)
+        if result.get("status") != "synced":
+            return "errors"
+        if deleted is None:
+            store.acknowledge(rel, result["content_hash"], doc, result["synced_at"])
+        return "synced"
+
+    def sync_all(self, store: Any, only: Optional[str] = None) -> dict[str, Any]:
         with self._sync_lock:
-            pull_res = self.pull_notes(store)
-            pushed = 0
-            errors = 0
-            for meta in store.list_notes():
-                if not meta["synced"]:
-                    try:
-                        note = store.read_note(meta["rel_path"])
-                        res = self.sync_note(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
-                        if res.get("status") == "synced":
-                            store.mark_synced(note["rel_path"], res["content_hash"], res["document_id"], res["synced_at"])
-                            pushed += 1
-                    except Exception as exc:
-                        errors += 1
-                        print(f"[scribe-sync] push({meta['rel_path']}) failed: {exc}", file=sys.stderr, flush=True)
-            summary = {
-                "status": "ok" if errors == 0 else "partial",
-                "synced": pushed,
-                "pulled": pull_res.get("pulled", 0),
-                "errors": errors,
-                "bank": self.bank_id,
-                "folder": self.folder_prefix,
-                "synced_at": datetime.now(timezone.utc).isoformat(),
-            }
+            summary = dict(status="ok", bank=self.bank_id, folder=self.folder_prefix,
+                           synced=0, pulled=0, removed=0, conflicts=0, errors=0)
+            if not resolve_hindsight_token():
+                summary["status"] = "unconfigured"
+            else:
+                try:
+                    remote = {item["rel_path"]: item for item in self.list_remote_notes()}
+                    paths = {only} if only else set(remote).union(n["rel_path"] for n in store.list_notes())
+                    for rel in sorted(paths):
+                        try:
+                            outcome = self._reconcile(store, rel, remote.get(rel))
+                            if outcome != "unchanged":
+                                summary[outcome] += 1
+                        except Exception:
+                            summary["errors"] += 1
+                except Exception:
+                    # No uploads if the inventory is incomplete or unavailable.
+                    summary["errors"] += 1
+                if summary["errors"] or summary["conflicts"]:
+                    summary["status"] = "partial"
+            summary["synced_at"] = datetime.now(timezone.utc).isoformat()
             self.last_sync_status = summary
             return summary

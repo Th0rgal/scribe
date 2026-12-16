@@ -408,12 +408,11 @@ def wpeMods (m : UInt32) : UInt32 :=
 
 /-- Map a Wayland pointer position (1/64 logical px sub-units) to the WPE stage's device-pixel space.
 The host divides by its own `wpe_scale` and zooms the page by `scale120`, so it expects device px
-relative to the stage origin (right of the `sbDevW`-wide native sidebar), not logical px. -/
+relative to the stage origin (right of the `sbDevW`-wide native sidebar), not logical px.
+Quantize once to the nearest physical pixel: truncation shifts fractional positions up/left.
+Keep signed coordinates for selection autoscroll outside the viewport. -/
 def webStagePointDev (scale120 : Nat) (sbDevW : Nat) (x y : Int) : Int × Int :=
   let sc : Int := (max 1 scale120 : Nat)
-  -- Quantize once to the nearest physical pixel. Truncating here systematically
-  -- shifts fractional positions up/left before WebKit computes DOM coordinates.
-  -- Keep signed coordinates for selection autoscroll outside the viewport.
   ((x * sc + 3840) / (64 * 120) - (sbDevW : Int), (y * sc + 3840) / (64 * 120))
 
 /-- The projection is within half a device pixel, including outside a captured stage. -/

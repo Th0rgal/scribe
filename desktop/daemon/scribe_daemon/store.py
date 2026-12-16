@@ -7,6 +7,7 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -25,14 +26,27 @@ class NoteMeta:
     synced: bool
 
 
+def locked(method):
+    from functools import wraps
+
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return call
+
+
 class NoteStore:
     def __init__(self, notes_dir: Path, state_db: Path) -> None:
+        self.lock = threading.RLock()
+        self.recovery = state_db.parent / 'deleted-notes'
         self.notes_dir = notes_dir.expanduser().resolve()
         self.notes_dir.mkdir(parents=True, exist_ok=True)
         state_db.parent.mkdir(parents=True, exist_ok=True)
         self.voiceprints_json = state_db.parent / "voiceprints.json"
         self.conn = sqlite3.connect(str(state_db), check_same_thread=False)
         self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS deleted_notes (rel_path TEXT PRIMARY KEY, base_hash TEXT NOT NULL)")
         self.conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sync_state (
@@ -141,6 +155,7 @@ class NoteStore:
             return vec
         return [round(v / norm, 6) for v in vec]
 
+    @locked
     def list_voiceprints(self, include_embeddings: bool = False) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT id, name, embedding_json, sample_count, source, notes, created_at, updated_at FROM voiceprints ORDER BY updated_at DESC"
@@ -166,6 +181,7 @@ class NoteStore:
             out.append(item)
         return out
 
+    @locked
     def create_voiceprint(
         self,
         name: str,
@@ -202,6 +218,7 @@ class NoteStore:
             "updated_at": now,
         }
 
+    @locked
     def update_voiceprint(
         self,
         vp_id: str,
@@ -241,6 +258,7 @@ class NoteStore:
             "relabeled_notes": relabeled,
         }
 
+    @locked
     def merge_voiceprints(
         self,
         ids: list[str],
@@ -323,11 +341,13 @@ class NoteStore:
             "relabeled_notes": relabeled,
         }
 
+    @locked
     def delete_voiceprint(self, vp_id: str) -> None:
         self.conn.execute("DELETE FROM voiceprints WHERE id = ?", (vp_id,))
         self.conn.commit()
         self._export_voiceprints_json()
 
+    @locked
     def relabel_speaker_in_notes(
         self,
         from_label: str,
@@ -369,7 +389,7 @@ class NoteStore:
         if not clean.endswith(".md"):
             clean += ".md"
         p = (self.notes_dir / clean).resolve()
-        if not str(p).startswith(str(self.notes_dir)):
+        if p == self.notes_dir or not p.is_relative_to(self.notes_dir):
             raise ValueError("Path escapes notes directory")
         return p
 
@@ -419,6 +439,7 @@ class NoteStore:
         ).fetchone()
         return bool(row and row[0] == h)
 
+    @locked
     def mark_synced(self, rel_path: str, content_hash: str, document_id: str, synced_at: str) -> None:
         self.conn.execute(
             """
@@ -433,6 +454,7 @@ class NoteStore:
         )
         self.conn.commit()
 
+    @locked
     def list_notes(self, query: str = "") -> list[dict]:
         notes: list[NoteMeta] = []
         q = query.strip().lower()
@@ -459,6 +481,7 @@ class NoteStore:
             )
         return [asdict(n) for n in notes]
 
+    @locked
     def read_note(self, rel_path: str) -> dict:
         p = self._safe_path(rel_path)
         if not p.is_file():
@@ -478,8 +501,11 @@ class NoteStore:
             "synced": self._is_synced(rel, md),
         }
 
+    @locked
     def write_note(self, rel_path: str, markdown: str) -> dict:
         p = self._safe_path(rel_path)
+        if self.deleted_hash(p.relative_to(self.notes_dir).as_posix()) is not None:
+            raise FileNotFoundError(rel_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".md.tmp")
         tmp.write_text(markdown, encoding="utf-8")
@@ -494,26 +520,62 @@ class NoteStore:
         self.conn.commit()
         return self.read_note(rel)
 
+    @locked
     def create_note(self, title: str = "Untitled Note", folder: str = "") -> dict:
         slug = f"{time.strftime('%Y-%m-%d_%H-%M-%S')}.md"
         clean_folder = folder.replace("\\", "/").strip("/")
         rel = f"{clean_folder}/{slug}" if clean_folder else slug
+        if self._safe_path(rel).exists() or self.deleted_hash(rel) is not None:
+            rel = f"{rel[:-3]}-{uuid.uuid4().hex[:8]}.md"
         return self.write_note(rel, f"# {title}\n\n")
 
+    @locked
     def delete_note(self, rel_path: str) -> None:
         p = self._safe_path(rel_path)
-        if p.is_file():
-            p.unlink()
-        self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
-        self.conn.execute("DELETE FROM sync_state WHERE rel_path = ?", (rel_path,))
-        self.conn.commit()
+        self.delete_path(p.relative_to(self.notes_dir).as_posix())
+
+    @locked
+    def base_hash(self, rel: str) -> Optional[str]:
+        row = self.conn.execute("SELECT content_hash FROM sync_state WHERE rel_path=?", (rel,)).fetchone()
+        return row[0] if row else None
+
+    @locked
+    def deleted_hash(self, rel: str) -> Optional[str]:
+        row = self.conn.execute("SELECT base_hash FROM deleted_notes WHERE rel_path=?", (rel,)).fetchone()
+        return row[0] if row else None
+
+    def _removed(self, path: Path) -> dict[str, str]:
+        files = path.rglob("*.md") if path.is_dir() else [path]
+        removed = {}
+        for file in files:
+            if file.is_file() and file.suffix == ".md" and not file.is_symlink():
+                rel = file.relative_to(self.notes_dir).as_posix()
+                removed[rel] = self.base_hash(rel) or hashlib.sha256(file.read_bytes()).hexdigest()
+        return removed
+
+    @locked
+    def record_removed(self, removed: dict[str, str]) -> None:
+        with self.conn:
+            for rel, digest in removed.items():
+                self.conn.execute("INSERT OR REPLACE INTO deleted_notes VALUES (?, ?)", (rel, digest))
+                self.conn.execute("DELETE FROM notes_fts WHERE rel_path=?", (rel,))
+                self.conn.execute("DELETE FROM sync_state WHERE rel_path=?", (rel,))
+
+    @locked
+    def acknowledge(self, rel: str, digest: str, doc: str, timestamp: str) -> None:
+        # A delete can race a network request. Its target is now the just-published version.
+        if self.deleted_hash(rel) is not None:
+            with self.conn:
+                self.conn.execute("UPDATE deleted_notes SET base_hash=? WHERE rel_path=?", (digest, rel))
+        else:
+            self.mark_synced(rel, digest, doc, timestamp)
 
     def safe_any_path(self, rel_path: str) -> Path:
         clean = rel_path.replace("\\", "/").lstrip("/")
         if not clean or ".." in Path(clean).parts:
             raise ValueError("Invalid path")
         p = (self.notes_dir / clean).resolve()
-        if not str(p).startswith(str(self.notes_dir)):
+        if p == self.notes_dir or not p.is_relative_to(self.notes_dir):
             raise ValueError("Path escapes notes directory")
         return p
 
@@ -532,6 +594,7 @@ class NoteStore:
             return "text"
         return "binary"
 
+    @locked
     def list_tree(self, query: str = "") -> dict[str, Any]:
         q = query.strip().lower()
 
@@ -610,21 +673,26 @@ class NoteStore:
             "nodes": _walk(self.notes_dir),
         }
 
+    @locked
     def create_folder(self, rel_path: str) -> dict[str, Any]:
         p = self.safe_any_path(rel_path)
         p.mkdir(parents=True, exist_ok=True)
         return {"type": "folder", "name": p.name, "rel_path": p.relative_to(self.notes_dir).as_posix()}
 
+    @locked
     def import_file(self, filename: str, data: bytes, folder: str = "") -> dict[str, Any]:
         clean_name = Path(filename).name.strip() or f"file_{int(time.time())}"
         clean_folder = folder.replace("\\", "/").strip("/")
         target_dir = self.safe_any_path(clean_folder) if clean_folder else self.notes_dir
         target_dir.mkdir(parents=True, exist_ok=True)
         dest = target_dir / clean_name
-        if dest.exists():
+        def reserved(path: Path) -> bool:
+            return path.exists() or self.deleted_hash(path.relative_to(self.notes_dir).as_posix()) is not None
+
+        if reserved(dest):
             stem, suffix = dest.stem, dest.suffix
             idx = 1
-            while dest.exists():
+            while reserved(dest):
                 dest = target_dir / f"{stem}_{idx}{suffix}"
                 idx += 1
         dest.write_bytes(data)
@@ -639,22 +707,33 @@ class NoteStore:
             "updated_at": stat.st_mtime,
         }
 
+    @locked
     def rename_path(self, old_rel: str, new_rel: str) -> dict[str, Any]:
         src = self.safe_any_path(old_rel)
         dst = self.safe_any_path(new_rel)
         if not src.exists():
             raise FileNotFoundError(old_rel)
+        removed = self._removed(src)
+        if dst.exists():
+            raise FileExistsError(new_rel)
+        for rel in removed:
+            target = dst / (self.notes_dir / rel).relative_to(src)
+            if self.deleted_hash(target.relative_to(self.notes_dir).as_posix()) is not None:
+                raise FileExistsError(new_rel)
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
+        self.record_removed(removed)
         new_posix = dst.relative_to(self.notes_dir).as_posix()
         return {"old_path": old_rel, "new_path": new_posix}
 
+    @locked
     def delete_path(self, rel_path: str) -> None:
         p = self.safe_any_path(rel_path)
-        if p.is_dir():
-            shutil.rmtree(p)
-        elif p.is_file():
-            p.unlink()
-        self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
-        self.conn.execute("DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
-        self.conn.commit()
+        if not p.exists():
+            return
+        removed = self._removed(p)
+        # Keep a recoverable copy outside the scanned tree, including folder attachments.
+        dest = self.recovery / uuid.uuid4().hex / p.relative_to(self.notes_dir)
+        dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.move(str(p), str(dest))
+        self.record_removed(removed)

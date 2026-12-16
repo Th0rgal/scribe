@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "md.th0rgal.orbvoice"
+    namespace = "md.th0rgal.scribe"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "md.th0rgal.orbvoice"
+        applicationId = "md.th0rgal.scribe"
         minSdk = 31
         targetSdk = 35
         versionCode = 1
@@ -56,6 +56,8 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
