@@ -1,10 +1,10 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import java.io.File
 import kotlinx.coroutines.runBlocking
-import md.th0rgal.orbvoice.HindsightSyncClient.deletionMarker
-import md.th0rgal.orbvoice.HindsightSyncClient.sha256
-import md.th0rgal.orbvoice.NoteSync.Outcome
+import md.th0rgal.scribe.HindsightSyncClient.deletionMarker
+import md.th0rgal.scribe.HindsightSyncClient.sha256
+import md.th0rgal.scribe.NoteSync.Outcome
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test

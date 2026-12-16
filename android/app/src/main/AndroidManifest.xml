@@ -23,7 +23,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
-        android:theme="@style/Theme.OrbVoice">
+        android:theme="@style/Theme.Scribe">
 
         <!-- Qualcomm Snapdragon 8 Elite Hexagon V79 NPU (FastRPC) & Adreno 830 OpenCL access on Android 12+ -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
@@ -46,7 +46,7 @@
             android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
-            android:theme="@style/Theme.OrbVoice">
+            android:theme="@style/Theme.Scribe">
             <meta-data
                 android:name="moto_cli_fullscreen_mode"
                 android:value="true" />

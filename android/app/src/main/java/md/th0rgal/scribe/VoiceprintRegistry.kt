@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import android.util.Log
@@ -50,7 +50,7 @@ object VoiceprintRegistry {
             }
             out
         } catch (e: Exception) {
-            Log.w("OrbVoice", "VoiceprintRegistry load failed: ${e.message}")
+            Log.w("Scribe", "VoiceprintRegistry load failed: ${e.message}")
             emptyList()
         }
     }
@@ -120,7 +120,7 @@ object VoiceprintRegistry {
             }
             registryFile(context).writeText(arr.toString(2))
         } catch (e: Exception) {
-            Log.w("OrbVoice", "VoiceprintRegistry save failed: ${e.message}")
+            Log.w("Scribe", "VoiceprintRegistry save failed: ${e.message}")
         }
     }
 

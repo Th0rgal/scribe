@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.Manifest
 import android.content.Context
@@ -178,7 +178,7 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            val prefs = remember { getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE) }
+            val prefs = remember { getSharedPreferences(VoiceNoteStore.PREFS_NAME, Context.MODE_PRIVATE) }
             var themeOverride by remember { mutableStateOf(prefs.getString("theme_override", "system") ?: "system") }
             val sysDark = isSystemInDarkTheme()
             val useDark = when (themeOverride) {
@@ -194,8 +194,8 @@ class MainActivity : ComponentActivity() {
                         else SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 )
             }
-            OrbVoiceTheme(darkTheme = useDark) {
-                OrbVoiceApp(
+            ScribeTheme(darkTheme = useDark) {
+                ScribeApp(
                     cutoutRect = cutoutRect,
                     screenBounds = screenBounds,
                     isDarkTheme = useDark,
@@ -222,7 +222,7 @@ private enum class VoiceTab(val label: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun OrbVoiceApp(
+private fun ScribeApp(
     cutoutRect: Rect?,
     screenBounds: Rect,
     isDarkTheme: Boolean,
@@ -263,7 +263,7 @@ private fun OrbVoiceApp(
         }
     }
 
-    val prefs = remember { context.getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences(VoiceNoteStore.PREFS_NAME, Context.MODE_PRIVATE) }
     var sparkAsrUrl by remember {
         mutableStateOf(prefs.getString("spark_asr_url", NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
             ?: NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
@@ -1429,7 +1429,7 @@ private fun TopOrbBar(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Icon(Icons.Rounded.FolderOpen, null, tint = OrbFgMuted, modifier = Modifier.size(13.dp))
-                    Text("Documents/OrbVoice", style = MaterialTheme.typography.labelSmall, color = OrbFgMuted)
+                    Text(VoiceNoteStore.PUBLIC_SUBDIR, style = MaterialTheme.typography.labelSmall, color = OrbFgMuted)
                 }
             }
             Box(

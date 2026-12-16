@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border

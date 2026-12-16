@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import android.util.Log
@@ -42,7 +42,7 @@ object ScribeEnginePool {
                     acquire(appCtx, cfg.localAsrModel, resolveLanguageHint(cfg))
                 }
             } catch (e: Throwable) {
-                Log.w("OrbVoice", "ScribeEnginePool prewarm failed: ${e.message}")
+                Log.w("Scribe", "ScribeEnginePool prewarm failed: ${e.message}")
             }
         }
     }

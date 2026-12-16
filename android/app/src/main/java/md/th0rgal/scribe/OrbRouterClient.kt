@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import android.util.Base64
@@ -46,7 +46,7 @@ data class OrbRouterConfig(
         )
 
         fun load(context: Context): OrbRouterConfig {
-            val prefs = context.getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE)
+            val prefs = context.getSharedPreferences(VoiceNoteStore.PREFS_NAME, Context.MODE_PRIVATE)
             return OrbRouterConfig(
                 baseUrl = prefs.getString("orb_router_url", DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL,
                 apiKey = prefs.getString("orb_router_key", "") ?: "",
@@ -66,7 +66,7 @@ data class OrbRouterConfig(
         }
 
         fun save(context: Context, cfg: OrbRouterConfig) {
-            context.getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE).edit()
+            context.getSharedPreferences(VoiceNoteStore.PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putString("orb_router_url", cfg.baseUrl.trim().trimEnd('/'))
                 .putString("orb_router_key", cfg.apiKey.trim())
                 .putString("orb_router_fast_model", cfg.fastModel.trim().ifEmpty { DEFAULT_FAST_MODEL })
@@ -202,7 +202,7 @@ object OrbRouterClient {
             }
             out.takeIf { it.isNotEmpty() }
         } catch (e: Exception) {
-            Log.w("OrbVoice", "Live reconcile failed: ${e.message}")
+            Log.w("Scribe", "Live reconcile failed: ${e.message}")
             null
         }
     }
@@ -271,10 +271,10 @@ object OrbRouterClient {
             val json = extractJsonObject(raw) ?: return null
             val cleaned = safeOptString(json, "cleaned", rawText).ifEmpty { rawText }
             val translated = safeOptString(json, "translated", "")
-            Log.d("OrbVoice", "LiveTranslate [$bidirectionalLangA<->$bidirectionalLangB]: '$rawText' -> '$translated'")
+            Log.d("Scribe", "LiveTranslate [$bidirectionalLangA<->$bidirectionalLangB]: '$rawText' -> '$translated'")
             LivePolishResult(cleaned = cleaned, translated = translated)
         } catch (e: Exception) {
-            Log.w("OrbVoice", "Live translate failed: ${e.message}")
+            Log.w("Scribe", "Live translate failed: ${e.message}")
             null
         }
     }
@@ -320,7 +320,7 @@ object OrbRouterClient {
             )?.trim()
             if (reply.isNullOrBlank() || reply.equals("null", ignoreCase = true) || reply.length > rawText.length * 3 + 40) null else reply
         } catch (e: Exception) {
-            Log.d("OrbVoice", "Live LLM polish skipped: ${e.message}")
+            Log.d("Scribe", "Live LLM polish skipped: ${e.message}")
             null
         }
     }
@@ -370,7 +370,7 @@ object OrbRouterClient {
             }
             PolishedNoteResult(title = title, summary = summary, segments = updatedSegs)
         } catch (e: Exception) {
-            Log.w("OrbVoice", "Full-note polish failed: ${e.message}")
+            Log.w("Scribe", "Full-note polish failed: ${e.message}")
             null
         }
     }
@@ -517,7 +517,7 @@ object OrbRouterClient {
             readTimeout = timeoutMs
             setRequestProperty("Authorization", "Bearer ${cfg.apiKey}")
             setRequestProperty("Content-Type", "application/json")
-            setRequestProperty("User-Agent", "orb-voice-android/2.0")
+            setRequestProperty("User-Agent", "scribe-android/2.0")
         }
         val body = JSONObject().apply {
             put("model", model)

@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.util.Base64
 import android.util.Log
@@ -88,7 +88,7 @@ object LocalQwen3ServerClient {
                 ?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
             conn.disconnect()
             if (code !in 200..299) {
-                Log.w("OrbVoice", "LocalQwen3Server HTTP $code: ${resp.take(160)}")
+                Log.w("Scribe", "LocalQwen3Server HTTP $code: ${resp.take(160)}")
                 return ""
             }
             val root = JSONObject(resp)
@@ -99,10 +99,10 @@ object LocalQwen3ServerClient {
                 .orEmpty()
             val cleaned = cleanQwenOutput(raw)
             val ms = (System.nanoTime() - t0) / 1_000_000L
-            Log.d("OrbVoice", "Qwen3-1.7B-LoRA decoded ${"%.1f".format(durationSec)}s in ${ms}ms -> ${cleaned.take(60)}")
+            Log.d("Scribe", "Qwen3-1.7B-LoRA decoded ${"%.1f".format(durationSec)}s in ${ms}ms -> ${cleaned.take(60)}")
             cleaned
         } catch (e: Throwable) {
-            Log.w("OrbVoice", "LocalQwen3Server transcribe failed: ${e.message}")
+            Log.w("Scribe", "LocalQwen3Server transcribe failed: ${e.message}")
             ""
         }
     }

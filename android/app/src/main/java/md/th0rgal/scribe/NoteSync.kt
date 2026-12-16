@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -6,9 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import md.th0rgal.orbvoice.HindsightSyncClient.deletionBase
-import md.th0rgal.orbvoice.HindsightSyncClient.deletionMarker
-import md.th0rgal.orbvoice.HindsightSyncClient.sha256
+import md.th0rgal.scribe.HindsightSyncClient.deletionBase
+import md.th0rgal.scribe.HindsightSyncClient.deletionMarker
+import md.th0rgal.scribe.HindsightSyncClient.sha256
 
 internal fun VoiceNote.documentId() = hindsightDocId.ifBlank { "scribe/$id.md" }
 internal fun VoiceNote.markdown() = if (isTextNote) VoiceNoteStore.renderTextNoteMarkdown(this)

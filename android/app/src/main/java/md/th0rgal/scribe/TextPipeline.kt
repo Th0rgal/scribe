@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import android.os.Environment
@@ -9,7 +9,7 @@ import kotlin.math.min
 /**
  * Shared text post-processing pipeline mirroring Murmure's `TextPipeline.swift` / `voiced/pipeline.py`:
  *  - Loads optional `vocabulary.txt` (one term per line, `#` comments) and `corrections.json`
- *    (`{"wrong": "right"}`) from `Documents/OrbVoice/` (seeded with Thomas's core dev vocabulary).
+ *    (`{"wrong": "right"}`) from `Documents/Scribe/` (seeded with Thomas's core dev vocabulary).
  *  - Applies exact case-insensitive corrections and bounded Levenshtein fuzzy snapping.
  */
 object TextPipeline {
@@ -27,10 +27,9 @@ object TextPipeline {
         val now = System.currentTimeMillis()
         if (now - lastLoadMs < 10_000L) return
         lastLoadMs = now
-        val dir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-            "OrbVoice"
-        )
+        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val dir = listOf(File(docs, "Scribe"), File(docs, "OrbVoice")).firstOrNull { it.isDirectory }
+            ?: File(docs, "Scribe")
         val vocabFile = File(dir, "vocabulary.txt")
         if (vocabFile.canRead()) {
             val parsed = vocabFile.readLines()

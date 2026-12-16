@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DGX Spark Parity Voice Service for Orb Voice (Phase 3).
+DGX Spark Parity Voice Service for Scribe (Phase 3).
 
 Runs the exact same WeSpeaker ResNet293-LM (256-D voiceprints) + NVIDIA Parakeet-TDT-0.6B-v3
 (or cohere-transcribe) stack on DGX Spark so phones without an NPU (or thin clients on home mesh)
@@ -22,11 +22,11 @@ from typing import Any
 from fastapi import FastAPI, File, UploadFile
 from pydantic import BaseModel
 
-DATA_DIR = pathlib.Path(os.environ.get("ORB_VOICE_DATA_DIR", "/var/lib/orb-voice"))
+DATA_DIR = pathlib.Path(os.environ.get("SCRIBE_VOICE_DATA_DIR") or os.environ.get("ORB_VOICE_DATA_DIR", "/var/lib/scribe-voice"))
 VOICEPRINTS_FILE = DATA_DIR / "voiceprints.json"
-MODELS_DIR = pathlib.Path(os.environ.get("ORB_VOICE_MODELS_DIR", str(DATA_DIR / "models")))
+MODELS_DIR = pathlib.Path(os.environ.get("SCRIBE_VOICE_MODELS_DIR") or os.environ.get("ORB_VOICE_MODELS_DIR", str(DATA_DIR / "models")))
 
-app = FastAPI(title="DGX Spark Orb Voice Parity Service", version="1.0.0")
+app = FastAPI(title="DGX Spark Scribe Voice Parity Service", version="1.0.0")
 
 
 class VoiceprintBatch(BaseModel):

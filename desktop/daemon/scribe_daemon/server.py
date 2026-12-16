@@ -326,7 +326,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     # Auto-wake Scribe on USB-connected phone and retry
                     try:
                         subprocess.run(["adb", "forward", "tcp:47922", "tcp:47922"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5, check=False)
-                        subprocess.run(["adb", "shell", "am", "start", "-n", "md.th0rgal.orbvoice/.MainActivity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, check=False)
+                        subprocess.run(["adb", "shell", "am", "start", "-n", "md.th0rgal.scribe/.MainActivity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.5, check=False)
                         time.sleep(1.2)
                         self._send_json(_send_ctrl())
                     except Exception as exc:

@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment

@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "md.th0rgal.orbvoice"
+    namespace = "md.th0rgal.scribe"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "md.th0rgal.orbvoice"
+        applicationId = "md.th0rgal.scribe"
         minSdk = 31
         targetSdk = 35
         versionCode = 1

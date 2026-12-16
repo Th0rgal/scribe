@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.ContentValues
 import android.content.Context
@@ -48,16 +48,29 @@ data class VoiceNote(
 }
 
 object VoiceNoteStore {
-    const val PUBLIC_SUBDIR = "Documents/OrbVoice"
+    const val PUBLIC_SUBDIR = "Documents/Scribe"
+    const val PREFS_NAME = "scribe_prefs"
     private val ioLock = Any()
 
     fun notesDir(context: Context): File {
-        // Prefer public /sdcard/Documents/OrbVoice (accessible from Android Files, Google Drive,
-        // and NixOS Flea at /mnt/android/Documents/OrbVoice). Fall back to app external files.
-        val publicDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-            "OrbVoice"
-        )
+        // Prefer public /sdcard/Documents/Scribe (accessible from Android Files, Google Drive,
+        // and NixOS Flea at /mnt/android/Documents/Scribe). Fall back to legacy Documents/OrbVoice
+        // if present and unmigrated, or to app external files.
+        val docsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
+        val publicDir = File(docsRoot, "Scribe")
+        val legacyDir = File(docsRoot, "OrbVoice")
+        if (!publicDir.exists() && legacyDir.isDirectory) {
+            if (!legacyDir.renameTo(publicDir)) {
+                val probe = File(legacyDir, ".writable")
+                try {
+                    probe.writeText("ok")
+                    probe.delete()
+                    return legacyDir
+                } catch (_: Exception) {
+                    // Fall through to creating Documents/Scribe or app-private storage
+                }
+            }
+        }
         if (publicDir.exists() || publicDir.mkdirs()) {
             val probe = File(publicDir, ".writable")
             try {
@@ -68,7 +81,7 @@ object VoiceNoteStore {
                 // Scoped storage restriction — fall through to app-owned dir + MediaStore export
             }
         }
-        val appDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "OrbVoice")
+        val appDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "Scribe")
         appDir.mkdirs()
         return appDir
     }
@@ -246,11 +259,11 @@ object VoiceNoteStore {
             }
             writeTextAtomic(File(note.jsonPath), root.toString(2))
 
-            // Mirror transcript & audio to public MediaStore Documents/OrbVoice only for voice notes in app-private dir
+            // Mirror transcript & audio to public MediaStore Documents/Scribe only for voice notes in app-private dir
             if (!isText && context != null) {
                 val publicRoot = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                    "OrbVoice"
+                    "Scribe"
                 )
                 if (!File(note.markdownPath).absolutePath.startsWith(publicRoot.absolutePath)) {
                     exportToMediaStore(context, File(note.markdownPath), "text/markdown")
@@ -350,8 +363,19 @@ object VoiceNoteStore {
                 val rawBody = obj.optString("body", "")
                 val rawSummary = obj.optString("summary", "")
                 val engineUsed = obj.optString("engine_used", "NPU")
-                val audioPath = obj.optString("audio_path", "")
-                val mdPath = obj.optString("markdown_path", File(dir, "${jf.nameWithoutExtension}.md").absolutePath)
+                val rawAudioPath = obj.optString("audio_path", "")
+                val audioPath = if (rawAudioPath.isNotBlank() && !File(rawAudioPath).exists()) {
+                    val sibling = File(dir, File(rawAudioPath).name)
+                    if (sibling.exists()) sibling.absolutePath else rawAudioPath
+                } else {
+                    rawAudioPath
+                }
+                val rawMdPath = obj.optString("markdown_path", "")
+                val mdPath = if (rawMdPath.isNotBlank() && File(rawMdPath).exists()) {
+                    rawMdPath
+                } else {
+                    File(dir, "${jf.nameWithoutExtension}.md").absolutePath
+                }
 
                 val isText = engineUsed == "text" || (audioPath.isBlank() && segs.isEmpty() && obj.optLong("duration_ms", 0L) == 0L)
                 val displaySummary = if (isText && rawSummary.startsWith("---\n")) {
