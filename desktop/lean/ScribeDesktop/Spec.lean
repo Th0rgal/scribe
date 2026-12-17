@@ -106,7 +106,10 @@ theorem wpeMods_alt_super : wpeMods 4 = 4 ∧ wpeMods 8 = 8 := by decide
 /-- At 1x with no sidebar the WPE stage point is the logical pixel itself. -/
 theorem webStagePointDev_unit (x y : Nat) :
     webStagePointDev 120 0 ((x * 64 : Nat) : Int) ((y * 64 : Nat) : Int) = ((x : Int), (y : Int)) := by
-  simp only [webStagePointDev, show max 1 120 = 120 from rfl, Prod.mk.injEq]
+  unfold webStagePointDev
+  change (((↑(x * 64 : Nat) : Int) * 120 + 3840) / 7680 - 0,
+    ((↑(y * 64 : Nat) : Int) * 120 + 3840) / 7680) = ((x : Int), (y : Int))
+  rw [Prod.mk.injEq]
   push_cast
   constructor <;> omega
 

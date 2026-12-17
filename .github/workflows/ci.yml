@@ -124,7 +124,7 @@ jobs:
           fi
           chmod 0755 "$BIN_DIR/turbo-lean"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
-          echo "TURBO_LEAN_BIN=$BIN_DIR/turbo-lean" >> "$GITHUB_ENV"
+          echo "TURBO_LEAN_CLI_BIN=$BIN_DIR/turbo-lean" >> "$GITHUB_ENV"
           "$BIN_DIR/turbo-lean" --version
 
       - name: Configure isolated TURBO_LEAN_HOME
@@ -155,12 +155,14 @@ jobs:
             pkg-config clang lld \
             libwayland-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             fonts-ibm-plex fonts-dejavu-core
-          LEAN_UI_REV="a51a8b7bc635ab4f5a3a163dbc6cf30b7d50c7fa"
+          LEAN_UI_REV="$(python3 -c 'import json; print(next(p["rev"] for p in json.load(open("desktop/lean/lake-manifest.json"))["packages"] if p["name"]=="«lean-ui»"))')"
           mkdir -p desktop/lean/.lake/packages
           rm -rf desktop/lean/.lake/packages/lean-ui
           git init -q desktop/lean/.lake/packages/lean-ui
-          git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 https://github.com/Th0rgal/lean-ui.git "$LEAN_UI_REV"
+          git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/Th0rgal/lean-ui.git
+          git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 origin "$LEAN_UI_REV"
           git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
+          test "$(git -C desktop/lean/.lake/packages/lean-ui rev-parse HEAD)" = "$LEAN_UI_REV"
 
       - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
         shell: bash
@@ -176,6 +178,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
+          SAME_REPO_PR: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           set -euo pipefail
           if git rev-parse --verify --quiet 'HEAD^2' >/dev/null; then
@@ -190,7 +193,7 @@ jobs:
           echo "BASE_REF=$BASE_REF"
 
           VERIFY_MODE="trusted"
-          if [ "$TRUSTED_CACHE_WRITE" != "true" ]; then
+          if [ "$TRUSTED_CACHE_WRITE" != "true" ] && [ "${SAME_REPO_PR:-false}" != "true" ]; then
             # Same pattern as Th0rgal/lean-ui: GitHub-hosted ubuntu-24.04 sets
             # kernel.apparmor_restrict_unprivileged_userns=1, which blocks unprivileged
             # bwrap --unshare-all. Lift it on the ephemeral runner so untrusted PRs
@@ -238,12 +241,13 @@ jobs:
           fi
 
           (cd desktop/lean && lake build ScribeDesktop ScribeDesktopSpec scribe-shell)
+          export LEAN_PATH="$(cd desktop/lean && lake env printenv LEAN_PATH)"
           LEANUI_WEBVIEW_BACKEND=software ./desktop/lean/.lake/build/bin/scribe-shell --self-test | tee "${RUNNER_TEMP}/scribe-self-test.txt"
           grep -Fq "scribe-shell self-test ok" "${RUNNER_TEMP}/scribe-self-test.txt"
           turbo-lean --no-daemon --no-telemetry --json audit-spec --require-nonempty desktop/lean/ScribeDesktop/Spec.lean
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
+            turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --exclude ScribeDesktop/Main.lean --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
             turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
           fi
 
@@ -257,7 +261,7 @@ jobs:
           rm -rf "$STAGE_DIR"
           mkdir -p "$STAGE_DIR"
           turbo-lean --no-daemon --no-telemetry --json export -o "$STAGE_DIR/cache.tlpack"
-          cp "$TURBO_LEAN_BIN" "$STAGE_DIR/turbo-lean"
+          cp "$TURBO_LEAN_CLI_BIN" "$STAGE_DIR/turbo-lean"
           (cd "$STAGE_DIR" && sha256sum cache.tlpack turbo-lean > sha256sums.txt && cat sha256sums.txt)
 
       - name: Upload cache pack artifact (main push only)

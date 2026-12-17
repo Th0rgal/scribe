@@ -12,7 +12,8 @@ package «ScribeDesktop» where
     "-ldl"
   ]
 
-require «lean-ui» from ".lake/packages/lean-ui/lean"
+require «lean-ui» from git
+  "https://github.com/Th0rgal/lean-ui.git" @ "54a8903e30ffbd7f9ba784cc4ce16b589d00aa05" / "lean"
 
 @[default_target]
 lean_lib «ScribeDesktop» where
