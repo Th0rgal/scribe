@@ -1,5 +1,6 @@
 [project]
 name = "scribe-desktop"
+exclude = ["ScribeDesktop/Main.lean"]
 
 [build]
 jobs = 4
@@ -88,4 +89,5 @@ allow = [
   "LeanUI.FFI=LeanUI.FFI.wvSendInput=lean_ui_wv_send_input",
   "LeanUI.FFI=LeanUI.FFI.wvAcquireFrame=lean_ui_wv_acquire_frame",
   "LeanUI.FFI=LeanUI.FFI.wvReleaseFrame=lean_ui_wv_release_frame",
+  "LeanUI.FFI=LeanUI.FFI.wvSetZeroCopy=lean_ui_wv_set_zero_copy",
 ]

@@ -75,7 +75,7 @@ let
     version = "0.2.0";
     src = ../desktop/lean;
 
-    nativeBuildInputs = [ pkg-config clang lld binutils ];
+    nativeBuildInputs = [ pkg-config clang lld binutils python3 ];
     buildInputs = [
       wayland
       libxkbcommon
@@ -100,6 +100,41 @@ let
       mkdir -p .lake/packages
       cp -r --no-preserve=mode,ownership ${lean-ui} .lake/packages/lean-ui
       chmod -R u+w .lake/packages/lean-ui
+      cp lakefile.lean lake-manifest.json "$TMPDIR/"
+      python3 - <<'PY'
+      import json, os, pathlib, re
+
+      root = pathlib.Path(os.environ["TMPDIR"])
+      lf = root / "lakefile.lean"
+      lf.write_text(
+          re.sub(
+              r'require\s+«lean-ui»\s+from\s+git\s+"[^"]+"\s*@\s*"[^"]+"\s*/\s*"lean"',
+              'require «lean-ui» from ".lake/packages/lean-ui/lean"',
+              lf.read_text(),
+          )
+      )
+
+      p = root / "lake-manifest.json"
+      data = json.loads(p.read_text())
+      new_pkgs = []
+      for entry in data.get("packages", []):
+          if entry.get("name") in ("«lean-ui»", "lean-ui"):
+              new_pkgs.append({
+                  "type": "path",
+                  "scope": entry.get("scope", ""),
+                  "name": entry["name"],
+                  "manifestFile": entry.get("manifestFile", "lake-manifest.json"),
+                  "inherited": entry.get("inherited", False),
+                  "dir": ".lake/packages/lean-ui/lean",
+                  "copy": False,
+                  "configFile": entry.get("configFile", "lakefile.lean"),
+              })
+          else:
+              new_pkgs.append(entry)
+      data["packages"] = new_pkgs
+      p.write_text(json.dumps(data, indent=1) + "\n")
+      PY
+      cp "$TMPDIR/lakefile.lean" "$TMPDIR/lake-manifest.json" .
 
       lake build scribe-shell
       lake build ScribeDesktopSpec

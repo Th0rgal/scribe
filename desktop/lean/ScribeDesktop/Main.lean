@@ -351,6 +351,7 @@ structure LiveApp where
   webImeSession : Nat := 0
   lastStageDevSize : Nat × Nat × Nat := (0, 0, 120)
   cachedRows : Array SidebarRow := #[]
+  paintedRows : Array SidebarRow := #[]
   cachedPalette : Array PaletteItem := #[]
   pendingBg : List BgCommand := []
   pendingWeb : List WebCommand := []
@@ -378,9 +379,18 @@ private def zeroCopyFits (hostHasDmabuf : Bool) (vk : Vulkan.VulkanContext) : Bo
   hostHasDmabuf && vk.backend == .vkInstanced && vk.canImportDmabuf
 
 private def refreshCaches (a : LiveApp) : LiveApp :=
+  let rows := buildSidebarRows a.ui
   { a with
-    cachedRows := buildSidebarRows a.ui
+    cachedRows := rows
+    paintedRows := if a.paintedRows.isEmpty then rows else a.paintedRows
     cachedPalette := Ui.buildScribePaletteItems a.ui }
+
+private def paintedSidebarRow? (a : LiveApp) (rIdx : Nat) : Option SidebarRow :=
+  let painted := if a.paintedRows.isEmpty then a.cachedRows else a.paintedRows
+  match painted[rIdx]? with
+  | some pRow =>
+    a.cachedRows.find? (fun cur => cur.id == pRow.id && cur.kind == pRow.kind)
+  | none => none
 
 private def LiveApp.pointerLogX (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).1 / subPerPx
 private def LiveApp.pointerLogY (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).2 / subPerPx
@@ -529,6 +539,12 @@ private def currentViewportLogical (rt : Runtime.RuntimeState LiveApp) : Int × 
   let (bw, bh) := rt.wayland.deviceBufferSize
   (max 360 (((bw * 120) / sc : Nat) : Int), max 240 (((bh * 120) / sc : Nat) : Int))
 
+private def stageSplitDev (layout : ShellLayoutState) (devW sc : Nat) : Nat :=
+  WebView.HybridInputSession.splitDevX devW sc layout.sidebarVisible layout.effectiveSidebarWidthPx
+
+private def stageSizeDev (layout : ShellLayoutState) (devW devH sc : Nat) : Nat × Nat :=
+  WebView.HybridInputSession.webStageSizeDev devW devH sc layout.sidebarVisible layout.effectiveSidebarWidthPx
+
 private def cancelGesture (a : LiveApp) : LiveApp :=
   let st := a.ui
   let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
@@ -578,7 +594,7 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
   let (vw, vh) := currentViewportLogical rt
   let sbLogW : Int := st.shellLayout.effectiveSidebarWidthPx
   let sc := max 1 rt.wayland.scale120
-  let sbDevW := st.shellLayout.effectiveSidebarWidthDev sc
+  let sbDevW := stageSplitDev st.shellLayout rt.wayland.deviceBufferSize.1 sc
   let modalOpen := st.inlineRename.isSome || st.kitContextMenu.isSome || st.kitPalette.isOpen
 
   match ev with
@@ -596,13 +612,45 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     let a1 := { a0 with windowActive := f }
     (replayHover a1 sc sbDevW, some vp)
 
-  | .resize _ _ | .scale _ =>
+  | .resize _ _ =>
     (a, some vp)
+
+  | .scale newScale =>
+    let probe : WebView.HybridInputSession := {
+      grab := if a.stageGrab then some .webStage else if a.grab.isSome then some .sidebar else none
+      held := (a.grab.map (·.held.map (·.toUInt32))).getD []
+      activeScale120 := a.lastStageDevSize.2.2
+    }
+    let (probe', hadWebGrab) := probe.onScaleChange newScale
+    let a0 := if hadWebGrab then
+        match a.grab with
+        | some g =>
+          let (px, py) := a.pointerSub.getD (0, 0)
+          let (wx, wy) := webStagePointDev sc sbDevW px py
+          let mods := wpeMods a.modsHeld
+          let released := g.held.foldl (fun acc btn =>
+            let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
+            enqueueWebInput acc (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn false mods)) a
+          { released with grab := none }
+        | none => { a with grab := none }
+      else if probe'.grab.isNone && a.grab.isSome then { a with grab := none }
+      else a
+    (a0, some vp)
 
   | .pointerLeave =>
     -- Wayland continues motion outside the window under its implicit grab. A real
     -- leave ends that grab (e.g. a popup took it); don't leave DOM buttons held.
-    let a0 := cancelGesture { a with pointerSub := none }
+    let webButtons :=
+      if st.shellLayout.resizingDivider then []
+      else if a.stageGrab then (a.grab.map (·.held)).getD []
+      else []
+    let (px, py) := a.pointerSub.getD (0, 0)
+    let (wx, wy) := webStagePointDev sc sbDevW px py
+    let mods := wpeMods a.modsHeld
+    let released := webButtons.foldl (fun acc btn =>
+      let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
+      enqueueWebInput acc (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn false mods)) a
+    let a0 := cancelGesture { released with pointerSub := none }
     let a1 := if a.stageGrab && a.windowActive then
         enqueueWebInput (enqueueWebInput a0 (.focus false)) (.focus true)
       else enqueueWebInput a0 (.scroll 0 0 0 5)
@@ -671,8 +719,23 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     -- 3. Active Inline Rename: click outside commits!
     else if let some ir := st.inlineRename then
       if down then
-        let aCommitted := commitInlineRename a0 ir.rowId ir.text
-        (aCommitted, some vp)
+        let row := a0.cachedRows.find? (·.id == ir.rowId)
+        let rowHit := row.bind fun r => rt.hitRegions.find? (·.1 == r.widgetId)
+        match row, rowHit with
+        | some r, some (_, rect) =>
+          let hit := hitTest rt.hitRegions x y
+          if btn == 0x110 && (hit == some inlineRenameHitId || hit == some r.widgetId) then
+            let indent := if r.kind == .nav || r.kind == .footer then 0 else r.depth * 16
+            let fieldHit := rt.hitRegions.find? (·.1 == inlineRenameHitId)
+            let fieldX := match fieldHit with
+              | some (_, fr) => fr.x / (subPerPx : Int)
+              | none => rect.x / (subPerPx : Int) + 34 + (indent : Int)
+            let innerW := InlineRenameState.renameFieldInnerWSub
+              (InlineRenameState.sidebarRowRenameAvailWSub st.shellLayout.effectiveSidebarWidthPx r.depth)
+            let next := ir.clickAtPx (lx - fieldX) 7 innerW
+            ({ a0 with ui := { st with inlineRename := some next } }, if next != ir then some vp else none)
+          else (commitInlineRename a0 ir.rowId ir.text, some vp)
+        | _, _ => (commitInlineRename a0 ir.rowId ir.text, some vp)
       else (a0, none)
     -- 4. Resizable 220px Divider (`±4px` grab + double-click reset)
     else if btn == 0x110 && st.shellLayout.sidebarVisible &&
@@ -687,12 +750,13 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
         -- Right-click opens native adaptive Dark/Light `ContextMenu`!
         match hitTest rt.hitRegions x y with
         | some hid =>
+          let paintedCount := if a0.paintedRows.isEmpty then a0.cachedRows.size else a0.paintedRows.size
           let rowIdx? : Option Nat :=
             if hid >= rowDisclosureHitBase + sidebarRowHitBase then some (hid - (rowDisclosureHitBase + sidebarRowHitBase))
             else if hid >= rowPlusHitBase + sidebarRowHitBase then some (hid - (rowPlusHitBase + sidebarRowHitBase))
-            else if hid >= sidebarRowHitBase && hid < sidebarRowHitBase + a0.cachedRows.size then some (hid - sidebarRowHitBase)
+            else if hid >= sidebarRowHitBase && hid < sidebarRowHitBase + paintedCount then some (hid - sidebarRowHitBase)
             else none
-          match rowIdx?.bind (a0.cachedRows[·]?) with
+          match rowIdx?.bind (paintedSidebarRow? a0) with
           | some row =>
             if row.kind == SidebarRowKind.folder || row.kind == SidebarRowKind.item then
               let s1 := reduce st (.contextSelectTreeItem row.id)
@@ -718,7 +782,7 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
             (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
           else if hid >= rowPlusHitBase + sidebarRowHitBase && hid < rowDisclosureHitBase + sidebarRowHitBase then
             let rIdx := hid - (rowPlusHitBase + sidebarRowHitBase)
-            match a0.cachedRows[rIdx]? with
+            match paintedSidebarRow? a0 rIdx with
             | some row =>
               if row.id == rowIdSectionNotes then
                 (refreshCaches { a0 with ui := reduce st (.startInlineNewFolder "") }, some vp)
@@ -729,15 +793,16 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
             | none => (a0, none)
           else if hid >= rowDisclosureHitBase + sidebarRowHitBase then
             let rIdx := hid - (rowDisclosureHitBase + sidebarRowHitBase)
-            match a0.cachedRows[rIdx]? with
+            match paintedSidebarRow? a0 rIdx with
             | some row =>
               if row.kind == SidebarRowKind.folder then
                 (refreshCaches { a0 with ui := reduce st (.toggleFolder row.id) }, some vp)
               else (a0, none)
             | none => (a0, none)
-          else if hid >= sidebarRowHitBase && hid < sidebarRowHitBase + a0.cachedRows.size then
+          else if hid >= sidebarRowHitBase &&
+              hid < sidebarRowHitBase + (if a0.paintedRows.isEmpty then a0.cachedRows.size else a0.paintedRows.size) then
             let rIdx := hid - sidebarRowHitBase
-            match a0.cachedRows[rIdx]? with
+            match paintedSidebarRow? a0 rIdx with
             | some row =>
               if row.id == rowIdNewNote then
                 (focusWebCommand a0 s!"window.__SCRIBE_NEW_NOTE__ && window.__SCRIBE_NEW_NOTE__({jsStringLiteral st.activeFolder});", some vp)
@@ -781,7 +846,24 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
   | .scroll x _ dx dy =>
     let lx : Int := x / (subPerPx : Int)
     let finger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
-    if modalOpen || st.shellLayout.resizingDivider then (a, none)
+    if st.kitContextMenu.isNone && st.kitPalette.isOpen then
+      let filtered := st.kitPalette.filterItems a.cachedPalette
+      let kp0 := st.kitPalette.onScroll filtered.size dy
+      -- One wheel detent is 1 logical px; `onScroll` only steps after 42px of remainder.
+      -- `onScroll` steps only after `42px` of remainder. A discrete wheel detent arrives as one
+      -- logical pixel (`|dy| = subPerPx`), far under that threshold, so nudge one row. Sub-pixel
+      -- fragments and touchpad samples (`finger`) stay on `kp0` so `scrollRemainder` accumulates.
+      let kp :=
+        if kp0.selectedIdx != st.kitPalette.selectedIdx || finger || dy == 0 || filtered.isEmpty ||
+            dy.natAbs >= pxToSub 42 then kp0
+        else
+          let cur := min st.kitPalette.selectedIdx (filtered.size - 1)
+          let nudged := if dy > 0 then min (filtered.size - 1) (cur + 1) else cur - min cur 1
+          { kp0 with selectedIdx := nudged, scrollRemainder := 0 }
+      if kp == st.kitPalette then (a, none)
+      else ({ a with ui := { st with kitPalette := kp } },
+        if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
+    else if modalOpen || st.shellLayout.resizingDivider then (a, none)
     else if lx < sbLogW && !a.stageGrab then
       let contentRowsH := a.cachedRows.size * 32 + 24
       let viewRowsH := max 120 (vh.toNat - 75)
@@ -824,24 +906,19 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
 
   | .preedit utf8 cb ce =>
     if let some ir := st.inlineRename then
-      (refreshCaches { a with ui := { st with inlineRename := some (ir.setPreedit utf8) } }, some vp)
+      (refreshCaches { a with ui := { st with inlineRename := some (ir.setPreeditWithCaret utf8 cb ce) } }, some vp)
     else if st.kitPalette.isOpen then
-      (refreshCaches { a with ui := { st with kitPalette := st.kitPalette.setPreedit utf8 } }, some vp)
+      (refreshCaches { a with ui := { st with kitPalette := st.kitPalette.setPreeditWithCaret utf8 cb ce } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome then
       (enqueueWebInput a (.imePreedit utf8 cb ce), none)
     else (a, none)
 
   | .imeBatch delBefore delAfter commit pre cb ce =>
     if let some ir := st.inlineRename then
-      let (text, cursor) := imeDelete ir.text ir.cursor delBefore delAfter
-      let ir1 := ({ ir with text, cursor } : InlineRenameState).insertText commit
-      let ir2 := ir1.setPreedit pre
+      let ir2 := ir.applyImeBatchWithCaret delBefore delAfter commit pre cb ce
       (refreshCaches { a with ui := { st with inlineRename := some ir2 } }, some vp)
     else if st.kitPalette.isOpen then
-      let p := st.kitPalette
-      let (query, _) := imeDelete p.query p.query.length delBefore delAfter
-      let p1 := ({ p with query } : PaletteState).insertText commit
-      let p2 := p1.setPreedit pre
+      let p2 := st.kitPalette.applyImeBatchWithCaret delBefore delAfter commit pre cb ce
       (refreshCaches { a with ui := { st with kitPalette := p2 } }, some vp)
     else if st.webFocused && a.webImeCaret.isSome then
       let a1 := if delBefore > 0 || delAfter > 0 || !commit.isEmpty then
@@ -884,7 +961,8 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       -- 3. Command Palette (`Cmd+Shift+F` / open palette)
       else if st.kitPalette.isOpen || (primary && shift && lower == 0x66) then
         let filtered := st.kitPalette.filterItems a0.cachedPalette
-        let (pNext, activated?, _) := st.kitPalette.onKey filtered sym effMods (state == .repeated)
+        let pageStep := paletteMaxVisibleRows (max 1 ((rt.wayland.deviceBufferSize.2 * 120) / sc))
+        let (pNext, activated?, _) := st.kitPalette.onKey filtered sym effMods (state == .repeated) pageStep
         let aNext := refreshCaches { a0 with ui := { st with kitPalette := pNext } }
         match activated? with
         | some it => (executePaletteChoice aNext it, some vp)
@@ -919,11 +997,31 @@ private def ownsWebFocus (a : LiveApp) : Bool :=
   a.windowActive && a.ui.webFocused && !a.ui.kitPalette.isOpen &&
     a.ui.inlineRename.isNone && a.ui.kitContextMenu.isNone
 
+private def releaseStageGrabToWeb (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) : LiveApp :=
+  match a.grab with
+  | some g =>
+    if g.owner != .stage then { a with grab := none }
+    else
+      let sc := max 1 rt.wayland.scale120
+      let sbDevW := stageSplitDev a.ui.shellLayout rt.wayland.deviceBufferSize.1 sc
+      let (px, py) := a.pointerSub.getD (0, 0)
+      let (wx, wy) := webStagePointDev sc sbDevW px py
+      let mods := wpeMods a.modsHeld
+      let released := g.held.foldl (fun acc btn =>
+        let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
+        enqueueWebInput acc (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn false mods)) a
+      { released with grab := none }
+  | none => a
+
 /-- Keep the WPE view and keyboard routing in sync. Focus must precede the
-    click or shortcut that transfers ownership, even in a batched event pump. -/
+    click or shortcut that transfers ownership, even in a batched event pump.
+    When a native modal opens mid-drag (`Ctrl+Shift+F`, `ContextMenu`, `InlineRename`),
+    revoke any active WPE stage grab with a synthesized button-up before blurring WPE. -/
 private def handleEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : Event) :
     LiveApp × Damage :=
-  let (next, dmg) := routeEvent rt a ev
+  let (next0, dmg) := routeEvent rt a ev
+  let nextModal := next0.ui.inlineRename.isSome || next0.ui.kitContextMenu.isSome || next0.ui.kitPalette.isOpen
+  let next := if nextModal && next0.stageGrab then releaseStageGrabToWeb rt next0 else next0
   if ownsWebFocus a == ownsWebFocus next then (next, dmg)
   else if ownsWebFocus next then
     let cmds := a.pendingWeb ++ [.sendInput (.focus true)] ++ next.pendingWeb.drop a.pendingWeb.length
@@ -1025,6 +1123,24 @@ def runSelfTest : IO UInt32 := do
     IO.eprintln "FAIL: Cut dimming flag not set on selected notes"
     return 1
   let stRen := reduce stCut (.startInlineRename "Research/leanui-architecture.md" "leanui-architecture")
+  let rename := refreshCaches { ui := stRen }
+  let some renameRow := rename.cachedRows.find? (·.id == "Research/leanui-architecture.md") | return 1
+  let renameRt : Runtime.RuntimeState LiveApp :=
+    { app := rename, hitRegions := [
+        (renameRow.widgetId, ⟨0, 0, pxToSub 220, pxToSub 30⟩),
+        (inlineRenameHitId, ⟨pxToSub (34 + renameRow.depth * 16), 0, pxToSub 160, pxToSub 30⟩)] }
+  let clickX := pxToSub (34 + renameRow.depth * 16 + 6 + 10)
+  let clicked := (routeEvent renameRt rename (.pointerButton clickX (pxToSub 15) 0x110 true)).1
+  unless clicked.ui.inlineRename.any (fun ir => ir.cursor == 2 && !ir.selectAll) && clicked.pendingBg.isEmpty do
+    IO.eprintln "FAIL: click inside rename row did not place caret without committing"
+    return 1
+  let outside := (routeEvent renameRt rename (.pointerButton (pxToSub 250) (pxToSub 15) 0x110 true)).1
+  let paletteApp := refreshCaches { ui := reduce st0 .openPalette }
+  let wheelRt := { renameRt with wayland.axisSource := 0 }
+  let scrolled := (routeEvent wheelRt paletteApp (.scroll 0 0 0 64)).1
+  unless outside.ui.inlineRename.isNone && scrolled.ui.kitPalette.selectedIdx == 1 && scrolled.pendingWeb.isEmpty do
+    IO.eprintln "FAIL: rename outside click or palette wheel routing"
+    return 1
   let stEsc1 := reduce stRen .escape
   if stEsc1.inlineRename.isSome || stEsc1.selection.cutIds.isEmpty then
     IO.eprintln "FAIL: First Escape should cancel InlineRename while preserving selection"
@@ -1123,6 +1239,19 @@ def runSelfTest : IO UInt32 := do
       [.sendInput (.scroll 0 224 _ 1)] => true
     | _, _ => false) do
     IO.eprintln "FAIL: lost fractional scroll, wheel source, lift or hold brake"
+    return 1
+
+  -- Wave 6B: intra-batch collapse + stale painted row click & mid-drag modal open grab revoke
+  let some childRow := rows.find? (·.id == "Research/variational-inference.md") | return 1
+  let staleAfterCollapse := (handleEvent
+    { app := collapsed, hitRegions := [(childRow.widgetId, ⟨0, 0, 6400, 6400⟩)] }
+    collapsed (.pointerButton 640 640 0x110 true)).1
+  let midDragModal := input drag (.key 0x66 3 .pressed)
+  let moveOverModal := input midDragModal (.pointerMove (500*64) 640)
+  unless staleAfterCollapse.pendingWeb.length == collapsed.pendingWeb.length &&
+      midDragModal.ui.kitPalette.isOpen && midDragModal.grab.isNone &&
+      moveOverModal.pendingWeb.length == midDragModal.pendingWeb.length do
+    IO.eprintln "FAIL: intra-batch stale painted row click or mid-drag modal stage grab leaked"
     return 1
 
   -- 4. Verify `LeanUI.WebView` IPC / fallback contract
@@ -1234,8 +1363,7 @@ private def runHeadlessGolden (args : List String) (rcfg : Runtime.RuntimeConfig
     st := reduce st .openPalette
     st := { st with kitPalette := { st.kitPalette with query := "Research", selectedIdx := 0 } }
 
-  let sbDevW := st.shellLayout.effectiveSidebarWidthDev sc
-  let stageDevW := max 1 (devW - min devW sbDevW)
+  let (stageDevW, _) := stageSizeDev st.shellLayout devW devH sc
 
   -- Spawn ephemeral `scribe-locald` + headless `leanui-webview-host` to capture a REAL WPE frame!
   let nonce ← IO.monoNanosNow
@@ -1387,8 +1515,7 @@ def main (args : List String) : IO UInt32 := do
 
   let wl ← Wayland.openWindow "Scribe" "scribe" rcfg.width rcfg.height rcfg.scale120
   let (bw0, bh0) := wl.deviceBufferSize
-  let sbDev0 := initUi.shellLayout.effectiveSidebarWidthDev wl.scale120
-  let stageDev0 := max 1 (bw0 - min bw0 sbDev0)
+  let (stageDev0, _) := stageSizeDev initUi.shellLayout bw0 bh0 wl.scale120
 
   let placeholder := refreshCaches { ui := initUi }
   -- The backend is only known once the runtime exists, so zero copy is decided from what the GPU
@@ -1434,7 +1561,9 @@ def main (args : List String) : IO UInt32 := do
       let startApp := syncThemeToWeb { placeholder with
         wv := wv
         zeroCopyOn := wantZeroCopy
+        paintedRows := placeholder.cachedRows
         lastStageDevSize := (stageDev0, max 1 bh0, wl.scale120) }
+      let paintedRowsRef ← IO.mkRef startApp.cachedRows
 
       Runtime.runWindow { rt0 with app := startApp }
         handleEvent
@@ -1454,11 +1583,12 @@ def main (args : List String) : IO UInt32 := do
           let spec := Ui.buildFrameSpec rt.app.ui rt.app.cachedRows rt.app.cachedPalette
                         rt.app.webImage bw bh sc rt.app.spinnerPhase
           let view ← composeAppShellScene (toTreeShaper fonts) rt.atlas bw bh sc spec
+          paintedRowsRef.set rt.app.cachedRows
           chrome.set (if spec.contextMenu.isSome || spec.palette.isOpen then none else
             rt.app.webImage.map fun img => (view.2.2.1, bw, bh, sc, img.width, img.height))
           return (view, []))
         (pollFrame := fun rt => do
-          let mut app := rt.app
+          let mut app := { rt.app with paintedRows := (← paintedRowsRef.get) }
           let mut dirty := false
           -- A new web frame only repaints the stage: the sidebar stays as it was.
           let mut webDirty := false
@@ -1481,11 +1611,11 @@ def main (args : List String) : IO UInt32 := do
           -- 1. Keep WPE viewport synced to `(devW - sbDevW, devH, scale120)`
           let sc := max 1 rt.wayland.scale120
           let (bw, bh) := rt.wayland.deviceBufferSize
-          let sbDev := app.ui.shellLayout.effectiveSidebarWidthDev sc
-          let stageDev := max 1 (bw - min bw sbDev)
-          let desiredSize := (stageDev, max 1 bh, sc)
+          let sbDev := stageSplitDev app.ui.shellLayout bw sc
+          let (stageDev, stageH) := stageSizeDev app.ui.shellLayout bw bh sc
+          let desiredSize := (stageDev, stageH, sc)
           if desiredSize != app.lastStageDevSize then
-            WebView.resize app.wv stageDev.toUInt32 (max 1 bh).toUInt32 sc.toUInt32
+            WebView.resize app.wv stageDev.toUInt32 stageH.toUInt32 sc.toUInt32
             app := replayHover { app with lastStageDevSize := desiredSize } sc sbDev
             dirty := true
 
@@ -1606,7 +1736,7 @@ def main (args : List String) : IO UInt32 := do
             app := { app with spinnerPhase := (app.spinnerPhase + 1) % 60 }
             dirty := true
 
-          let stageRect : Rect := ⟨(min bw sbDev : Nat), 0, stageDev, max 1 bh⟩
+          let stageRect : Rect := ⟨sbDev, 0, stageDev, stageH⟩
           return (app, if dirty then some rt.viewportDeviceRect
                        else if webDirty then some stageRect else none))
         (hasProducer := fun _ => true)
@@ -1616,6 +1746,12 @@ def main (args : List String) : IO UInt32 := do
           rt.app.ui.sidebarScroll.coasting || rt.app.ui.recordingActive ||
           rt.app.ui.phoneRecording || rt.app.ui.syncBusy)
         (animationPeriodMs := fun rt => if rt.app.ui.sidebarScroll.coasting then 16 else 83)
+        (focusTraps := fun a =>
+          if a.ui.kitContextMenu.isSome then [[]]
+          else if a.ui.inlineRename.isSome then [[inlineRenameHitId]]
+          else if a.ui.kitPalette.isOpen then
+            [paletteCardHitId :: (List.range 64).map (paletteRowHitBase + ·)]
+          else [])
         (imeSessionKey := fun a =>
           if a.ui.inlineRename.isSome then "scribe-inline-rename"
           else if a.ui.kitPalette.isOpen then "scribe-palette"
