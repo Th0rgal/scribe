@@ -1,4 +1,8 @@
-# Scribe
+<p align="center">
+  <img src="docs/icon.png" width="96" height="96" alt="Scribe icon" />
+</p>
+
+<h1 align="center">Scribe</h1>
 
 **Scribe** is a fast, local-first **Markdown + LaTeX + Voice Notes** app for **Desktop (Linux/Wayland & macOS)** and **Android**, designed around the **Orb hybrid mode** aesthetic (dark & light mode) with automatic background sync to Hindsight (`thomas` bank under the `scribe/` folder).
 

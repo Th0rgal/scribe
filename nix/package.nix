@@ -167,12 +167,13 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/bin" "$out/share/scribe/ui" "$out/share/applications" "$out/share/icons/hicolor/scalable/apps"
+    mkdir -p "$out/bin" "$out/share/scribe/ui" "$out/share/applications" "$out/share/icons/hicolor/scalable/apps" "$out/share/icons/hicolor/512x512/apps"
     install -m 0755 "${scribeShell}/bin/scribe-shell" "$out/bin/.scribe-shell-unwrapped"
     ln -s "${leanui-webview-host}/bin/leanui-webview-host" "$out/bin/leanui-webview-host"
     cp -r desktop/ui/dist/* "$out/share/scribe/ui/"
     cp assets/scribe.desktop "$out/share/applications/scribe.desktop"
     cp assets/scribe.svg "$out/share/icons/hicolor/scalable/apps/scribe.svg"
+    cp docs/icon.png "$out/share/icons/hicolor/512x512/apps/scribe.png"
 
     makeWrapper "$out/bin/.scribe-shell-unwrapped" "$out/bin/scribe-shell" \
       --set LEANUI_WEBVIEW_HOST "${leanui-webview-host}/bin/leanui-webview-host" \
