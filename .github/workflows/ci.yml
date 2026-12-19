@@ -247,6 +247,10 @@ jobs:
           turbo-lean --no-daemon --no-telemetry --json audit-spec --require-nonempty desktop/lean/ScribeDesktop/Spec.lean
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            # pr-verify builds the base in its own checkout. Do not load the
+            # head's Lake modules or shared runtime into the older compiler.
+            unset LEAN_PATH LD_LIBRARY_PATH LIBRARY_PATH
+            elan toolchain install "$(git show "$BASE_REF:desktop/lean/lean-toolchain")"
             turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --exclude ScribeDesktop/Main.lean --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
             turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
           fi
