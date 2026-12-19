@@ -93,6 +93,7 @@ let
       export PATH="${clang}/bin:${lld}/bin:${binutils}/bin:${leanToolchain}/bin:$PATH"
       export CC="${clang}/bin/clang"
       export LEAN_CC="${clang}/bin/clang"
+      export LEAN_AR="${binutils}/bin/ar"
       export LEANUI_TEXT_CFLAGS="$(pkg-config --cflags freetype2 harfbuzz fontconfig)"
       export CPATH="${lib.makeSearchPathOutput "dev" "include" [ wayland libxkbcommon freetype harfbuzz fontconfig ]}''${CPATH:+:$CPATH}"
       export LIBRARY_PATH="${leanToolchain}/lib:${lib.makeLibraryPath [ wayland libxkbcommon freetype harfbuzz fontconfig ]}''${LIBRARY_PATH:+:$LIBRARY_PATH}"
