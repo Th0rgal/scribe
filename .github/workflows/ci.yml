@@ -160,7 +160,7 @@ jobs:
           rm -rf desktop/lean/.lake/packages/lean-ui
           git init -q desktop/lean/.lake/packages/lean-ui
           git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/lfglabs-dev/lean-ui.git
-          git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 origin "$LEAN_UI_REV"
+          git -C desktop/lean/.lake/packages/lean-ui fetch -q --no-tags origin "$LEAN_UI_REV"
           git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
           test "$(git -C desktop/lean/.lake/packages/lean-ui rev-parse HEAD)" = "$LEAN_UI_REV"
 
@@ -254,7 +254,7 @@ jobs:
             # Give the offline verifier both pinned dependency snapshots.
             BASE_UI="$(git show "$BASE_REF:desktop/lean/lake-manifest.json" | jq -er '.packages[] | select(.name == "«lean-ui»") | .rev')"
             [[ "$BASE_UI" =~ ^[0-9a-f]{40}$ ]]
-            git -C desktop/lean/.lake/packages/lean-ui fetch --no-tags --depth 1 origin "$BASE_UI"
+            git -C desktop/lean/.lake/packages/lean-ui fetch --no-tags origin "$BASE_UI:refs/heads/verify-base"
             turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --exclude ScribeDesktop/Main.lean --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
             turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
           fi
