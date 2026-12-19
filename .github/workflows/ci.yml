@@ -23,11 +23,11 @@ concurrency:
 
 jobs:
   desktop-lean:
-    name: Desktop Lean 4.36.0 Chrome + turbo-lean Verification
+    name: Desktop Lean 4.37.1 Chrome + turbo-lean Verification
     runs-on: ${{ vars.SCRIBE_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/scribe' && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
-      TURBO_LEAN_COMMIT: 56e615fbd230ff63c3c3c2e9b1432fa578f47127
+      TURBO_LEAN_COMMIT: 42959f584df4867a80fa66e0a55ad7240e069ebe
       TURBO_LEAN_NO_DAEMON: "1"
       TURBO_LEAN_TELEMETRY: "off"
     steps:
@@ -114,7 +114,7 @@ jobs:
             STAGE_ROOT="${RUNNER_TEMP}/turbo-lean-stage"
             rm -rf "$SRC_DIR" "$STAGE_ROOT"
             git init -q "$SRC_DIR"
-            git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
             test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TURBO_LEAN_COMMIT"
             CARGO_TARGET_DIR="${RUNNER_TEMP}/turbo-lean-target" cargo build --release --locked --manifest-path "$SRC_DIR/Cargo.toml" -p turbo-lean
@@ -159,8 +159,8 @@ jobs:
           mkdir -p desktop/lean/.lake/packages
           rm -rf desktop/lean/.lake/packages/lean-ui
           git init -q desktop/lean/.lake/packages/lean-ui
-          git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/Th0rgal/lean-ui.git
-          git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 origin "$LEAN_UI_REV"
+          git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/lfglabs-dev/lean-ui.git
+          git -C desktop/lean/.lake/packages/lean-ui fetch -q --no-tags origin "$LEAN_UI_REV"
           git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
           test "$(git -C desktop/lean/.lake/packages/lean-ui rev-parse HEAD)" = "$LEAN_UI_REV"
 
@@ -194,7 +194,7 @@ jobs:
 
           VERIFY_MODE="trusted"
           if [ "$TRUSTED_CACHE_WRITE" != "true" ] && [ "${SAME_REPO_PR:-false}" != "true" ]; then
-            # Same pattern as Th0rgal/lean-ui: GitHub-hosted ubuntu-24.04 sets
+            # Same pattern as lfglabs-dev/lean-ui: GitHub-hosted ubuntu-24.04 sets
             # kernel.apparmor_restrict_unprivileged_userns=1, which blocks unprivileged
             # bwrap --unshare-all. Lift it on the ephemeral runner so untrusted PRs
             # are verified inside turbo-lean's bubblewrap sandbox.
@@ -247,6 +247,14 @@ jobs:
           turbo-lean --no-daemon --no-telemetry --json audit-spec --require-nonempty desktop/lean/ScribeDesktop/Spec.lean
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            # pr-verify builds the base in its own checkout. Do not load the
+            # head's Lake modules or shared runtime into the older compiler.
+            unset LEAN_CC LEAN_PATH LD_LIBRARY_PATH LIBRARY_PATH
+            elan toolchain install "$(git show "$BASE_REF:desktop/lean/lean-toolchain")"
+            # Give the offline verifier both pinned dependency snapshots.
+            BASE_UI="$(git show "$BASE_REF:desktop/lean/lake-manifest.json" | jq -er '.packages[] | select(.name == "«lean-ui»") | .rev')"
+            [[ "$BASE_UI" =~ ^[0-9a-f]{40}$ ]]
+            git -C desktop/lean/.lake/packages/lean-ui fetch --no-tags origin "$BASE_UI:refs/heads/verify-base"
             turbo-lean --no-daemon --no-telemetry --json pr-verify --base "$BASE_REF" --project-dir desktop/lean --mode "$VERIFY_MODE" --exclude ScribeDesktop/Main.lean --receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
             turbo-lean --no-daemon --no-telemetry --json verify-receipt "${RUNNER_TEMP}/scribe-ci-receipt.json"
           fi
