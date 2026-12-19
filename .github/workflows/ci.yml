@@ -237,7 +237,8 @@ jobs:
           cp desktop/lean/.lake/build/lib/liblean_ui_c.a desktop/lean/.lake/packages/lean-ui/lean/.lake/build/lib/liblean_ui_c.a
 
           if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
-            turbo-lean --no-daemon --no-telemetry --json build ScribeDesktop ScribeDesktopSpec --project-dir desktop/lean --trust-domain trusted || echo "::warning::turbo-lean CAS build fallback to lake build"
+            # Only audited actions can be exported to the rolling cache.
+            turbo-lean --no-daemon --no-telemetry --json build --audit ScribeDesktop ScribeDesktopSpec --project-dir desktop/lean --trust-domain trusted
           fi
 
           (cd desktop/lean && lake build ScribeDesktop ScribeDesktopSpec scribe-shell)
