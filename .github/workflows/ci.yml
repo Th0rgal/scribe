@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   desktop-lean:
-    name: Desktop Lean 4.36.0 Chrome + turbo-lean Verification
+    name: Desktop Lean 4.37.1 Chrome + turbo-lean Verification
     runs-on: ${{ vars.SCRIBE_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/scribe' && ((github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
@@ -114,7 +114,7 @@ jobs:
             STAGE_ROOT="${RUNNER_TEMP}/turbo-lean-stage"
             rm -rf "$SRC_DIR" "$STAGE_ROOT"
             git init -q "$SRC_DIR"
-            git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/Th0rgal/turbo-lean.git "$TURBO_LEAN_COMMIT"
+            git -C "$SRC_DIR" fetch -q --depth 1 https://github.com/lfglabs-dev/turbo-lean.git "$TURBO_LEAN_COMMIT"
             git -C "$SRC_DIR" checkout -q FETCH_HEAD
             test "$(git -C "$SRC_DIR" rev-parse HEAD)" = "$TURBO_LEAN_COMMIT"
             CARGO_TARGET_DIR="${RUNNER_TEMP}/turbo-lean-target" cargo build --release --locked --manifest-path "$SRC_DIR/Cargo.toml" -p turbo-lean
@@ -159,7 +159,7 @@ jobs:
           mkdir -p desktop/lean/.lake/packages
           rm -rf desktop/lean/.lake/packages/lean-ui
           git init -q desktop/lean/.lake/packages/lean-ui
-          git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/Th0rgal/lean-ui.git
+          git -C desktop/lean/.lake/packages/lean-ui remote add origin https://github.com/lfglabs-dev/lean-ui.git
           git -C desktop/lean/.lake/packages/lean-ui fetch -q --depth 1 origin "$LEAN_UI_REV"
           git -C desktop/lean/.lake/packages/lean-ui checkout -q FETCH_HEAD
           test "$(git -C desktop/lean/.lake/packages/lean-ui rev-parse HEAD)" = "$LEAN_UI_REV"
@@ -194,7 +194,7 @@ jobs:
 
           VERIFY_MODE="trusted"
           if [ "$TRUSTED_CACHE_WRITE" != "true" ] && [ "${SAME_REPO_PR:-false}" != "true" ]; then
-            # Same pattern as Th0rgal/lean-ui: GitHub-hosted ubuntu-24.04 sets
+            # Same pattern as lfglabs-dev/lean-ui: GitHub-hosted ubuntu-24.04 sets
             # kernel.apparmor_restrict_unprivileged_userns=1, which blocks unprivileged
             # bwrap --unshare-all. Lift it on the ephemeral runner so untrusted PRs
             # are verified inside turbo-lean's bubblewrap sandbox.

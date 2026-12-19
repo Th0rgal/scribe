@@ -13,7 +13,7 @@ PRs touching the active path globs below are automatically tagged `warn:active-o
 
 | Active Track | Active Path Globs | Current Scope |
 | :--- | :--- | :--- |
-| Lean `v4.36.0` & Shared `lean-ui` v2 Chrome Alignment | `desktop/lean/lakefile.lean`, `desktop/lean/lean-toolchain` | Toolchain lockstep with `lean-ui` v2 and rolling `turbo-lean` warm cache |
+| Lean `v4.37.1` & Shared `lean-ui` v2 Chrome Alignment | `desktop/lean/lakefile.lean`, `desktop/lean/lean-toolchain` | Toolchain lockstep with `lean-ui` v2 and rolling `turbo-lean` warm cache |
 
 ---
 

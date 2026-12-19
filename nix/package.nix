@@ -23,15 +23,15 @@
 }:
 
 let
-  leanVersion = "4.36.0";
+  leanVersion = lib.removeSuffix "\n" (lib.removePrefix "leanprover/lean4:v" (builtins.readFile ../desktop/lean/lean-toolchain));
   leanArchiveSpec = {
     x86_64-linux = {
       artifact = "lean-${leanVersion}-linux.tar.zst";
-      sha256 = "2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb";
+      sha256 = "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1";
     };
     aarch64-linux = {
       artifact = "lean-${leanVersion}-linux_aarch64.tar.zst";
-      sha256 = "35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726";
+      sha256 = "58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f";
     };
   }.${stdenv.hostPlatform.system}
     or (throw "Unsupported system for Lean ${leanVersion}: ${stdenv.hostPlatform.system}");
