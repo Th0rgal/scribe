@@ -152,7 +152,8 @@ def buildScribePaletteItems (st : ScribeState) : Array PaletteItem := Id.run do
 blitting the live WPE WebKit `RasterImage` 1:1 into the right-hand editorial stage. -/
 def buildFrameSpec (st : ScribeState) (rows : Array SidebarRow)
     (paletteCatalog : Array PaletteItem) (webImage : Option RasterImage)
-    (devW devH scale120 : Nat) (spinnerPhase : Nat := 0) : AppShellFrameSpec :=
+    (devW devH scale120 : Nat) (spinnerPhase : Nat := 0)
+    (sidebarScrollbarDragActive : Bool := false) : AppShellFrameSpec :=
   let sc := max 1 scale120
   let theme := kitTheme st.theme (frosted := true)
   let sbDevW := st.shellLayout.effectiveSidebarWidthDev sc
@@ -181,6 +182,10 @@ def buildFrameSpec (st : ScribeState) (rows : Array SidebarRow)
     sidebarRows := rows
     sidebarSelection := st.selection
     sidebarScrollYPx := st.sidebarScroll.offsetPx
+    sidebarScrollSub := some st.sidebarScroll.offsetSub
+    sidebarScrollbar := st.sidebarScrollbar
+    sidebarScrollbarDragging := sidebarScrollbarDragActive
+    nowMs := st.nowMs
     inlineRename := st.inlineRename
     hoveredHitId := st.hoveredHitId
     spinnerPhase := spinnerPhase
