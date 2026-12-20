@@ -94,6 +94,8 @@ structure ScribeState where
   theme : ThemeMode := .dark
   shellLayout : ShellLayoutState := {}
   sidebarScroll : ScrollPhysics := {}
+  sidebarScrollbar : OverlayScrollbarState := {}
+  nowMs : Nat := 0
   notesRootLabel : String := "~/Notes"
   tree : List NoteNode := []
   expandedFolders : List String := []

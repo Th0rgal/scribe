@@ -548,8 +548,9 @@ private def stageSizeDev (layout : ShellLayoutState) (devW devH sc : Nat) : Nat 
 private def cancelGesture (a : LiveApp) : LiveApp :=
   let st := a.ui
   let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
+  let sb := st.sidebarScrollbar.onWindowBlur
   let layout := { st.shellLayout with resizingDivider := false }
-  let ui := { st with hoveredHitId := none, sidebarScroll := sp, shellLayout := layout }
+  let ui := { st with hoveredHitId := none, sidebarScroll := sp, sidebarScrollbar := sb, shellLayout := layout }
   { a with grab := none, scrollOwner := none, scrollRemainder := (0, 0), webCursorShape := 1, ui }
 
 /-- WPE flags: SUBPX = 1, FINGER = 2, STOP = 4. Preserve fractions of a
@@ -670,13 +671,21 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       (refreshCaches { a0 with ui := { st with shellLayout := sh', hoveredHitId := hov } },
        if changed then some vp else none)
     else if a.grab.isSome || modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx then
-      let dmg : Damage := if hov != st.hoveredHitId then some vp else none
-      let a1 := { a0 with ui := { st with hoveredHitId := hov } }
+      let sbBoundsSub : Rect := ⟨0, pxToSub 35, pxToSub sbLogW.toNat, pxToSub (max 1 (vh.toNat - 35))⟩
+      let sb' :=
+        if !modalOpen && !st.shellLayout.resizingDivider && st.shellLayout.sidebarVisible then
+          st.sidebarScrollbar.onPointerMoveInBounds sbBoundsSub x y
+        else st.sidebarScrollbar.onPointerLeave
+      let sbChanged := sb' != st.sidebarScrollbar
+      let dmg : Damage := if hov != st.hoveredHitId || sbChanged then some vp else none
+      let a1 := { a0 with ui := { st with hoveredHitId := hov, sidebarScrollbar := sb', nowMs := a.lastEventMs } }
       let crossed := a.pointerLogX >= sbLogW && lx < sbLogW
       (if crossed then stageMove (enqueueWebInput a1 (.scroll 0 0 0 5)) sc sbDevW x y else a1, dmg)
     else
-      let a1 := stageMove { a0 with ui := { st with hoveredHitId := none } } sc sbDevW x y
-      (a1, if st.hoveredHitId.isSome then some vp else none)
+      let sb' := st.sidebarScrollbar.onPointerLeave
+      let sbChanged := sb' != st.sidebarScrollbar
+      let a1 := stageMove { a0 with ui := { st with hoveredHitId := none, sidebarScrollbar := sb' } } sc sbDevW x y
+      (a1, if st.hoveredHitId.isSome || sbChanged then some vp else none)
 
   | .pointerButton x y btn down =>
     let lx : Int := x / (subPerPx : Int)
@@ -746,6 +755,15 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       else (a0, none)
     -- 5. Pointer inside Native Frosted Sidebar (`lx < sbLogW`)
     else if lx < sbLogW then
+      let (spTap, tapConsumed) :=
+        if btn == 0x110 && down then st.sidebarScroll.onPointerButtonDown true
+        else if btn == 0x110 && !down then st.sidebarScroll.onPointerButtonUp true
+        else (st.sidebarScroll, false)
+      if tapConsumed then
+        ({ a0 with ui := { st with sidebarScroll := spTap } }, if down then some vp else none)
+      else
+      let st := { st with sidebarScroll := spTap }
+      let a0 := { a0 with ui := st }
       if btn == 0x111 && down then
         -- Right-click opens native adaptive Dark/Light `ContextMenu`!
         match hitTest rt.hitRegions x y with
@@ -870,8 +888,10 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       let limit := contentRowsH - min contentRowsH viewRowsH
       let sp0 := { st.sidebarScroll with limitPx := limit }
       let sp1 := sp0.applyScrollDelta dy a.lastEventMs finger
+      let sb1 := st.sidebarScrollbar.onScrollMoved (sp1.offsetSub != st.sidebarScroll.offsetSub || dy != 0) a.lastEventMs
       let a0 := if a.scrollOwner == some .stage then enqueueWebInput a (.scroll 0 0 0 5) else a
-      ({ a0 with ui := { st with sidebarScroll := sp1 }, scrollOwner := some .native, scrollRemainder := (0, 0) }, some vp)
+      ({ a0 with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1, nowMs := a.lastEventMs },
+                 scrollOwner := some .native, scrollRemainder := (0, 0) }, some vp)
     else
       let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
       (webScroll { a with ui := { st with sidebarScroll := sp } } dx dy finger, none)
@@ -887,7 +907,12 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     (a1, if sp.coasting then some vp else none)
 
   | .scrollTo _ off =>
-    ({ a with ui := { st with sidebarScroll := { st.sidebarScroll with offsetPx := off / 64 } } }, some vp)
+    let contentRowsH := a.cachedRows.size * 32 + 24
+    let viewRowsH := max 120 (vh.toNat - 75)
+    let limit := contentRowsH - min contentRowsH viewRowsH
+    let sp1 := st.sidebarScroll.setOffsetSub (limit * subPerPx) off
+    let sb1 := st.sidebarScrollbar.onScrollMoved true a.lastEventMs
+    ({ a with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1, nowMs := a.lastEventMs } }, some vp)
 
   | .text utf8 =>
     if let some ir := st.inlineRename then
@@ -1579,14 +1604,15 @@ def main (args : List String) : IO UInt32 := do
                   if let some (.image 0 src dst radius _) := base.back? then
                     if dst.x == stage.x then
                       let scene := base.pop.push (.image 0 src dst radius img.generation)
-                      return ((rt.atlas, 0, scene, rt.hitRegions, rt.focusableOrder), [])
+                      return ((rt.atlas, 0, scene, rt.hitRegions, rt.focusableOrder), rt.scrollRegions)
+          let sidebarDragActive := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
           let spec := Ui.buildFrameSpec rt.app.ui rt.app.cachedRows rt.app.cachedPalette
-                        rt.app.webImage bw bh sc rt.app.spinnerPhase
-          let view ← composeAppShellScene (toTreeShaper fonts) rt.atlas bw bh sc spec
+                        rt.app.webImage bw bh sc rt.app.spinnerPhase sidebarDragActive
+          let (view, sbScrollRegions) ← composeAppShellSceneWithScroll (toTreeShaper fonts) rt.atlas bw bh sc spec
           paintedRowsRef.set rt.app.cachedRows
           chrome.set (if spec.contextMenu.isSome || spec.palette.isOpen then none else
             rt.app.webImage.map fun img => (view.2.2.1, bw, bh, sc, img.width, img.height))
-          return (view, []))
+          return (view, toScrollRegions sbScrollRegions))
         (pollFrame := fun rt => do
           let mut app := { rt.app with paintedRows := (← paintedRowsRef.get) }
           let mut dirty := false
@@ -1727,12 +1753,20 @@ def main (args : List String) : IO UInt32 := do
                   retiring := retiring }
                 webDirty := true
 
-          -- 6. Step sidebar kinetic scroll coasting & spinner animation
+          -- 6. Step sidebar kinetic scroll coasting, overlay scrollbar fade & viewport-gated spinner
+          app := { app with ui := { app.ui with nowMs := nowMs } }
+          let (_, vhLog) := currentViewportLogical rt
+          let viewRowsH := max 120 (vhLog.toNat - 75)
+          let hasOverflow := app.cachedRows.size * 32 + 24 > viewRowsH
+          let sbDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
           if app.ui.sidebarScroll.coasting then
-            let (sp', moved) := app.ui.sidebarScroll.stepCoast nowMs
-            app := { app with ui := { app.ui with sidebarScroll := sp' } }
+            let (sp', moved) := app.ui.sidebarScroll.stepCoastSub nowMs
+            let sb' := app.ui.sidebarScrollbar.onScrollMoved moved nowMs
+            app := { app with ui := { app.ui with sidebarScroll := sp', sidebarScrollbar := sb' } }
             if moved then dirty := true
-          if app.ui.recordingActive || app.ui.phoneRecording || app.ui.syncBusy then
+          if app.ui.sidebarScrollbar.needsAnimationTick hasOverflow nowMs sbDrag then
+            dirty := true
+          if app.windowActive && hasVisibleRunningSidebarRow app.cachedRows app.ui.sidebarScroll.offsetPx viewRowsH then
             app := { app with spinnerPhase := (app.spinnerPhase + 1) % 60 }
             dirty := true
 
@@ -1743,9 +1777,20 @@ def main (args : List String) : IO UInt32 := do
         (wakeFd := some wakeFd)
         (workPending := fun a => !a.pendingBg.isEmpty || !a.pendingWeb.isEmpty)
         (animationVisible := fun rt =>
-          rt.app.ui.sidebarScroll.coasting || rt.app.ui.recordingActive ||
-          rt.app.ui.phoneRecording || rt.app.ui.syncBusy)
-        (animationPeriodMs := fun rt => if rt.app.ui.sidebarScroll.coasting then 16 else 83)
+          let (_, vhLog) := currentViewportLogical rt
+          let viewRowsH := max 120 (vhLog.toNat - 75)
+          let hasOverflow := rt.app.cachedRows.size * 32 + 24 > viewRowsH
+          let sbDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
+          rt.app.ui.sidebarScroll.coasting ||
+          rt.app.ui.sidebarScrollbar.needsAnimationTick hasOverflow rt.app.ui.nowMs sbDrag ||
+          (rt.app.windowActive && hasVisibleRunningSidebarRow rt.app.cachedRows rt.app.ui.sidebarScroll.offsetPx viewRowsH))
+        (animationPeriodMs := fun rt =>
+          let (_, vhLog) := currentViewportLogical rt
+          let viewRowsH := max 120 (vhLog.toNat - 75)
+          let hasOverflow := rt.app.cachedRows.size * 32 + 24 > viewRowsH
+          let sbDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
+          if rt.app.ui.sidebarScroll.coasting ||
+             rt.app.ui.sidebarScrollbar.needsAnimationTick hasOverflow rt.app.ui.nowMs sbDrag then 16 else 83)
         (focusTraps := fun a =>
           if a.ui.kitContextMenu.isSome then [[]]
           else if a.ui.inlineRename.isSome then [[inlineRenameHitId]]
