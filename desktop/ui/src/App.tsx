@@ -28,7 +28,7 @@ interface CopilotMsg {
 }
 
 const copilotToolLabels: Record<string, string> = {
-  note_read_current: "Read the open note",
+  note_read_current: "Read the target note",
   note_edit_current: "Requested a text edit",
   note_replace_current: "Requested a full rewrite",
   note_create: "Requested a new note",
@@ -265,6 +265,52 @@ export function App() {
 
   const allFolders = createMemo(() => collectFolders(treeNodes()));
   const allItems = createMemo(() => flattenItems(treeNodes()));
+  // The sidebar may be filtered. Keep the last complete tree for @ completion.
+  const [noteIndex, setNoteIndex] = createSignal<TreeNode[]>([]);
+  const [chatTarget, setChatTarget] = createSignal('');
+  const [mention, setMention] = createSignal<{ start: number; end: number; query: string }>();
+  const [highlight, setHighlight] = createSignal(0);
+  const matches = createMemo(() => {
+    const token = mention();
+    if (!token || selectionOnly()) return [];
+    const q = token.query.toLowerCase();
+    const notes = query() ? noteIndex() : allItems();
+    return notes.filter(n => n.type === 'note' &&
+      [n.title, n.rel_path].some(s => s?.toLowerCase().includes(q)))
+      .sort((a, b) => Number(!!b.title?.toLowerCase().startsWith(q)) - Number(!!a.title?.toLowerCase().startsWith(q)))
+      .slice(0, 8);
+  });
+  function updateMention(input: HTMLInputElement) {
+    const end = input.selectionStart ?? 0;
+    const match = input.value.slice(0, end).match(/(?:^|\s)@([^@\n]*)$/);
+    setHighlight(0);
+    setMention(match && end === input.selectionEnd && !selectionOnly()
+      ? { start: end - match[1].length - 1, end, query: match[1] } : undefined);
+  }
+  function tagNote(note: TreeNode) {
+    const token = mention();
+    if (!token) return;
+    setChatTarget(note.rel_path);
+    setCopilotInput(copilotInput().slice(0, token.start) + copilotInput().slice(token.end));
+    setMention(undefined);
+    copilotInputRef?.focus();
+    copilotInputRef?.setSelectionRange(token.start, token.start);
+  }
+  function promptKey(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    const list = matches();
+    if (mention() && e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation(); setMention(undefined);
+    } else if (list.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const i = (highlight() + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
+      setHighlight(i);
+      document.getElementById(`cp-note-${i}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (list.length && (e.key === 'Enter' || e.key === 'Tab')) {
+      e.preventDefault();
+      if (!e.repeat) tagNote(list[highlight()] ?? list[0]);
+    } else if (e.key === 'Enter' && !e.repeat) void sendCopilot();
+  }
   const searchResults = createMemo(() => {
     const q = searchQuery().trim().toLowerCase();
     const items = allItems();
@@ -489,6 +535,7 @@ export function App() {
       if (!res.ok) return;
       const data = await res.json();
       const nodes: TreeNode[] = data.nodes || [];
+      if (!q) setNoteIndex(flattenItems(nodes));
       setTreeNodes(nodes);
       if (!currentPath() && !selectedFile()) {
         const requestedOpen = new URLSearchParams(window.location.search).get("open");
@@ -917,6 +964,8 @@ export function App() {
   createEffect(() => {
     currentPath(); canvasView(); viewingPhoneLive();
     setCopilotContext(n => n + 1);
+    setChatTarget('');
+    setMention(undefined);
     setCopilotReview(undefined);
     setCopilotNotice("");
   });
@@ -957,9 +1006,12 @@ export function App() {
     const selection = only ? copilotRange() : undefined;
     if (only && !selection?.text.trim()) return setCopilotNotice("Select text in Edit mode first.");
     const context = copilotContext();
-    const path = viewingPhoneLive() || canvasView() !== "note" ? null : currentPath();
+    const target = only ? '' : chatTarget();
+    const path = target || (viewingPhoneLive() || canvasView() !== 'note' ? null : currentPath());
+    const content = target ? `${q}\n\n@${target}` : q;
     const doc = editorApi?.view.state.doc;
-    const next: CopilotMsg[] = [...copilotMsgs(), { role: "user", content: q, context, selection }];
+    const next: CopilotMsg[] = [...copilotMsgs(), { role: "user", content, context, selection }];
+    setMention(undefined);
     setCopilotMsgs(next);
     if (prompt === copilotInput()) setCopilotInput("");
     setCopilotNotice("");
@@ -973,7 +1025,8 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(only ? { prompt: q, selection: selection!.text } : {
           messages: next.filter(m => !m.selection && !m.error && m.context === context)
-            .map(({ role, content }) => ({ role, content })), current_path: path,
+            .map(({ role, content }) => ({ role, content })),
+          current_path: path,
         }),
       });
       if (only && [404, 405, 501].includes(res.status)) throw new Error("Update the daemon for read-only selection prompts.");
@@ -2048,19 +2101,41 @@ export function App() {
             <button aria-pressed={!selectionOnly()} onClick={() => setSelectionOnly(false)}>Chat · can edit</button>
             <button aria-pressed={selectionOnly()} onClick={() => setSelectionOnly(true)}>Selection · read-only</button>
           </div>
-          <div class="copilot-input-row">
-            <input
-              ref={copilotInputRef}
-              type="text"
-              aria-label="Copilot prompt"
-              placeholder={selectionOnly() ? "Ask about selected text…" : "Ask or edit this note…"}
-              value={copilotInput()}
-              onInput={(e) => setCopilotInput(e.currentTarget.value)}
-              onKeyDown={(e) => e.key === "Enter" && !e.isComposing && sendCopilot()}
-            />
-            <button class="orb-send-btn" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
-              {copilotBusy() ? "…" : "Send"}
+          <Show when={!selectionOnly() && chatTarget()}>
+            <button class="cp-target" title={`Remove target: ${chatTarget()}`} aria-label={`Remove target: ${chatTarget()}`}
+              onClick={() => { setChatTarget(''); copilotInputRef?.focus(); }}>
+              <span>@{chatTarget()}</span> ×
             </button>
+          </Show>
+          <div class="cp-composer">
+            <Show when={mention() && !selectionOnly()}>
+              <div id="cp-notes" class="cp-notes" role="listbox" aria-label="Tag a note" onMouseDown={e => e.preventDefault()}>
+                <For each={matches()} fallback={<small>No matching notes</small>}>{(note, i) => (
+                  <button type="button" role="option" tabindex="-1" id={`cp-note-${i()}`} aria-selected={highlight() === i()}
+                    title={note.rel_path} onClick={() => tagNote(note)}>
+                    <span>{note.title || note.name}</span><small>{note.rel_path}</small>
+                  </button>
+                )}</For>
+              </div>
+            </Show>
+            <div class="copilot-input-row">
+              <input
+                ref={copilotInputRef}
+                type="text" role="combobox" aria-autocomplete="list" aria-controls="cp-notes"
+                aria-expanded={!!mention()} aria-activedescendant={matches().length ? `cp-note-${highlight()}` : undefined}
+                aria-label="Copilot prompt"
+                placeholder={selectionOnly() ? "Ask about selected text…" : "Ask or edit · @ to tag a note"}
+                value={copilotInput()}
+                onInput={e => { setCopilotInput(e.currentTarget.value); updateMention(e.currentTarget); }}
+                onClick={e => updateMention(e.currentTarget)}
+                onBlur={() => setMention(undefined)}
+                onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMention(e.currentTarget); }}
+                onKeyDown={promptKey}
+              />
+              <button class="orb-send-btn" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
+                {copilotBusy() ? "…" : "Send"}
+              </button>
+            </div>
           </div>
         </aside>
       </Show>

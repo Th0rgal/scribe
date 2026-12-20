@@ -33,3 +33,19 @@
 .editorial .copilot-input-row { border: none; padding: 0 14px 14px; }
 .editorial .copilot-input-row input { min-width: 0; background: var(--surface-card); }
 .cp-plain { white-space: pre-wrap; }
+.cp-composer { position: relative; }
+.cp-notes {
+  position: absolute; bottom: 100%; left: 14px; right: 14px; z-index: 3;
+  max-height: min(36vh, 300px); overflow-y: auto; padding: 4px; margin-bottom: 5px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface);
+  box-shadow: 0 5px 18px #0002;
+}
+.cp-notes button { display: grid; width: 100%; text-align: left; gap: 2px; }
+.cp-notes button[aria-selected=true] { background: var(--surface-hover); color: var(--fg-strong); }
+.cp-notes :is(span, small), .cp-target span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cp-notes small { display: block; padding: 2px 7px; }
+.cp-notes button small { padding: 0; }
+.editorial .cp-target:not(.orb-send-btn) {
+  display: flex; gap: 6px; max-width: calc(100% - 28px); margin: 0 14px 7px;
+  background: var(--surface-hover); color: var(--fg-strong);
+}

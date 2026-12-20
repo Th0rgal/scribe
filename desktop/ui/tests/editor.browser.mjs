@@ -33,6 +33,9 @@ try {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (url.pathname === '/api/tree') return route.fulfill({ json: { nodes: ['Journal', 'Notes'].map(folder => ({
+        type: 'folder', name: folder, rel_path: folder, children: [{ type: 'note', title: 'Untitled Note', name: 'My note.md', rel_path: `${folder}/My note.md` }],
+      })) } });
       if (url.pathname === '/api/copilot/selection') prompts.push(route.request().postDataJSON());
       return route.fulfill({ json: url.pathname === '/api/note' ? { markdown, rel_path: 'test.md' } :
         url.pathname === '/api/copilot/selection' ? { readonly: true, reply: 'Résumé 🐈' } : {} });
@@ -162,6 +165,28 @@ try {
     assert.equal(await line(0).textContent(), 'StartStart');
     await key('Control+z');
     await geometry(page, scale);
+    const input = page.getByLabel('Copilot prompt');
+    await page.getByText('Chat · can edit').click();
+    await input.fill('Review @Un');
+    const choices = page.getByRole('option');
+    assert.equal(await choices.count(), 2);
+    await key('Escape');
+    assert.ok(await input.isVisible());
+    await input.fill('Review @Untitled N');
+    await key('ArrowDown');
+    await key('Enter');
+    assert.equal(await input.inputValue(), 'Review ');
+    const request = page.waitForRequest(r => r.url().endsWith('/api/copilot/chat'));
+    await key('Enter');
+    const payload = (await request).postDataJSON();
+    assert.equal(payload.current_path, 'Notes/My note.md');
+    assert.match(payload.messages.at(-1).content, /Notes\/My note\.md/);
+    await page.locator('.cp-target').click();
+    await input.fill('user@example.org');
+    assert.equal(await choices.count(), 0);
+    await input.fill('Edit @Journal/');
+    await choices.first().click();
+    assert.match(await page.locator('.cp-target').textContent(), /Journal\/My note\.md/);
     assert.deepEqual(errors, []);
     await page.close();
   }
