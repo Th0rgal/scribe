@@ -187,6 +187,31 @@ try {
     await input.fill('Edit @Journal/');
     await choices.first().click();
     assert.match(await page.locator('.cp-target').textContent(), /Journal\/My note\.md/);
+    if (index === 0) {
+      const path = 'Journal/Local/recording.md';
+      await page.evaluate(() => {
+        window.nativeEvents = [];
+        window.webkit = { messageHandlers: { leanuiNative: { postMessage: m => window.nativeEvents.push(JSON.parse(m)) } } };
+        window.__SCRIBE_NEW_RECORDING__('Journal/Local');
+      });
+      await page.route('**/api/record/start', r => r.fulfill({ json: { recording: true } }));
+      await page.route('**/api/record/stop', r => {
+        assert.equal(r.request().postDataJSON().folder, 'Journal/Local');
+        return r.fulfill({ json: { rel_path: path } });
+      });
+      await page.route('**/api/note?path=Journal*', r => r.fulfill({ json: {
+        rel_path: path, markdown: '# Recording', audio_rel_path: path.replace('.md', '.wav'),
+      } }));
+      await page.locator('.orb-record-btn').click();
+      await page.locator('.orb-stop-btn').click();
+      await page.getByText(`Saved locally · ${path}`).waitFor();
+      assert.match(await page.locator('.recording-card audio').getAttribute('src'), /recording\.wav$/);
+      assert.equal(await page.evaluate(() => window.nativeEvents.find(e => e.command === 'vault_changed')?.reveal), path);
+      await page.evaluate(() => window.__SCRIBE_NEW_RECORDING__());
+      await page.route('**/api/record/start', r => r.fulfill({ status: 400, json: { error: 'No microphone' } }));
+      await page.locator('.orb-record-btn').click();
+      await page.getByRole('alert').getByText(/No microphone/).waitFor();
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }

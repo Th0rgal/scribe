@@ -1073,6 +1073,13 @@ private def handleWebMessage (a0 : LiveApp) (raw : String) : LiveApp × Bool :=
         let caretOpt := if foc != 0 then some ⟨cx, cy, cw, ch⟩ else none
         ({ a0 with webImeCaret := caretOpt, webImeSession := sess.toNat }, false)
       | .error _ => (a0, false)
+    else if cmd == "vault_changed" then
+      let path := (extractJsonStringField j "reveal").getD ""
+      let parents := (path.splitOn "/").dropLast
+      let (_, ui) := parents.foldl (fun (baseDir, st) name =>
+        let folder := if baseDir == "" then name else baseDir ++ "/" ++ name
+        (folder, reduce st (.expandFolder folder))) ("", a0.ui)
+      (enqueueBg (refreshCaches { a0 with ui }) .reloadVault, true)
     else if cmd == "writing_focus" then
       let enter := (extractJsonBoolField j "enabled").getD false
       let visible := a0.ui.shellLayout.sidebarVisible

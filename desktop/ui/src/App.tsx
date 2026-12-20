@@ -126,6 +126,9 @@ export function App() {
   const [newNoteFolder, setNewNoteFolder] = createSignal("");
   const [newNoteDraft, setNewNoteDraft] = createSignal("");
   const [recFolder, setRecFolder] = createSignal("");
+  const [recStarting, setRecStarting] = createSignal(false);
+  const [recError, setRecError] = createSignal("");
+  const [savedRecording, setSavedRecording] = createSignal("");
   const [recSource, setRecSource] = createSignal<"desktop" | "phone">("desktop");
   const [folderMenuOpen, setFolderMenuOpen] = createSignal(false);
   const [navHistory, setNavHistory] = createSignal<Array<{ kind: "note" | "file"; path: string }>>([]);
@@ -413,7 +416,7 @@ export function App() {
   function openNewRecordingStudio(folder = activeFolder()) {
     setViewingPhoneLive(false);
     setSelectedFile(null);
-    setRecFolder(folder);
+    if (!isRecording() && !recStarting() && !isTranscribing()) setRecFolder(folder);
     setCanvasView("new-recording");
   }
 
@@ -923,38 +926,52 @@ export function App() {
   }
 
   async function toggleRecording() {
-    if (isTranscribing()) return;
+    if (isTranscribing() || recStarting()) return;
+    setRecError("");
     if (!isRecording()) {
       if (!recMic() && !recSys()) return;
-      const res = await fetch("/api/record/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mic: recMic(), system_audio: recSys() }),
-      });
-      if (res.ok) {
+      setRecStarting(true);
+      try {
+        const res = await fetch("/api/record/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mic: recMic(), system_audio: recSys() }),
+        });
+        const status = await res.json();
+        if (!res.ok || !status.recording) throw new Error(status.error || "Recorder unavailable");
         setIsRecording(true);
-        setRecElapsed(0);
+        setRecElapsed(Math.floor(status.elapsed_secs || 0));
         clearInterval(recTimer);
         recTimer = window.setInterval(() => setRecElapsed((s) => s + 1), 1000);
+      } catch (error) {
+        setRecError(`Could not start recording: ${error}`);
+      } finally {
+        setRecStarting(false);
       }
     } else {
       clearInterval(recTimer);
       setIsRecording(false);
       setIsTranscribing(true);
-      setSyncText("↻ Transcribing & diarizing...");
+      let saved = "";
       try {
         const res = await fetch("/api/record/stop", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folder: recFolder() }),
         });
-        if (res.ok) {
-          const note = await res.json();
-          await fetchNotes();
-          await openNote(note.rel_path);
-          setMode("preview");
-          setSyncText("● Recording saved & synced");
-        }
+        const note = await res.json();
+        if (!res.ok || !note.rel_path) throw new Error(note.error || "Missing recording path");
+        saved = note.rel_path;
+        setSavedRecording(saved);
+        postToNativeShell({ command: "vault_changed", reveal: saved });
+        const parts = saved.split("/").slice(0, -1);
+        setExpandedFolders(prev => ({ ...prev, ...Object.fromEntries(parts.map((_, i) => [parts.slice(0, i + 1).join("/"), true])) }));
+        await openNote(saved);
+        if (currentPath() !== saved) throw new Error("Could not open recording");
+        setMode("preview");
+        await fetchNotes();
+      } catch (error) {
+        setRecError(saved ? `Saved locally · ${saved}. ${error}` : `Recording save not confirmed: ${error}`);
       } finally {
         setIsTranscribing(false);
       }
@@ -1755,6 +1772,11 @@ export function App() {
           </div>
         </header>
 
+        <Show when={recError()}>
+          <div class="recording-card" role="alert"><div class="recording-top">
+            <span>{recError()}</span><button class="icon-btn" onClick={() => setRecError("")}>Dismiss</button>
+          </div></div>
+        </Show>
         <Show when={canvasView() === "new-note"}>
           <section class="orb-composer-stage">
             <div class="orb-composer-wrap">
@@ -1888,6 +1910,9 @@ export function App() {
             <>
               <Show when={audioPath() || detectedSpeakers().length > 0}>
                 <div class="recording-card">
+                  <Show when={savedRecording() && savedRecording() === currentPath()}>
+                    <span role="status" class="orb-composer-hint">Saved locally · {savedRecording()}</span>
+                  </Show>
                   <Show when={audioPath()}>
                     {(ap) => <audio controls src={`/api/audio/${encodeFilePath(ap())}`} />}
                   </Show>
