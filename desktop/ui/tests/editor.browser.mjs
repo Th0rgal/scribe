@@ -118,7 +118,7 @@ try {
     await page.locator('.cm-content:focus').waitFor();
     assert.equal(await prompt.isVisible(), false);
     await key('Control+k');
-    await page.locator('.copilot-pane input:focus').waitFor();
+    await page.locator('.copilot-pane textarea:focus').waitFor();
     await page.getByLabel('Close Copilot').click();
     await page.locator('.cm-content:focus').waitFor();
     await line(2).click();
@@ -166,7 +166,17 @@ try {
     await key('Control+z');
     await geometry(page, scale);
     const input = page.getByLabel('Copilot prompt');
-    await page.getByText('Chat · can edit').click();
+    await page.locator('.cp-scope button').first().click();
+    await input.fill('First');
+    const single = await input.boundingBox();
+    await key('Shift+Enter');
+    await page.keyboard.type('Second');
+    assert.equal(await input.inputValue(), 'First\nSecond');
+    assert.ok((await input.boundingBox()).height > single.height);
+    await page.getByRole('button', { name: 'Tag a note' }).click();
+    await page.getByRole('option').first().click();
+    assert.equal(await input.inputValue(), 'First\nSecond');
+    await page.locator('.cp-target').click();
     await input.fill('Review @Un');
     const choices = page.getByRole('option');
     assert.equal(await choices.count(), 2);

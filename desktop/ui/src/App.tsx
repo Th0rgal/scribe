@@ -200,7 +200,14 @@ export function App() {
   // load/save so keystrokes never re-render Solid state or the preview.
   let editorApi: MarkdownEditorApi | undefined;
   let pendingSavePath: string | null = null;
-  let copilotInputRef: HTMLInputElement | undefined;
+  let copilotInputRef: HTMLTextAreaElement | undefined;
+  createEffect(() => {
+    copilotInput(); copilotOpen(); copilotWidth();
+    const input = copilotInputRef;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${input.scrollHeight}px`;
+  });
   let copilotMessagesRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   let importTargetFolder = "";
@@ -283,7 +290,15 @@ export function App() {
       .sort((a, b) => Number(!!b.title?.toLowerCase().startsWith(q)) - Number(!!a.title?.toLowerCase().startsWith(q)))
       .slice(0, 8);
   });
-  function updateMention(input: HTMLInputElement) {
+  function pickNote() {
+    const input = copilotInputRef;
+    if (!input) return;
+    input.focus();
+    const at = input.selectionStart;
+    setHighlight(0);
+    setMention({ start: at, end: at, query: '' });
+  }
+  function updateMention(input: HTMLTextAreaElement) {
     const end = input.selectionStart ?? 0;
     const match = input.value.slice(0, end).match(/(?:^|\s)@([^@\n]*)$/);
     setHighlight(0);
@@ -300,7 +315,7 @@ export function App() {
     copilotInputRef?.setSelectionRange(token.start, token.start);
   }
   function promptKey(e: KeyboardEvent) {
-    if (e.isComposing) return;
+    if (e.isComposing || (e.shiftKey && e.key === 'Enter')) return;
     const list = matches();
     if (mention() && e.key === 'Escape') {
       e.preventDefault(); e.stopPropagation(); setMention(undefined);
@@ -312,7 +327,10 @@ export function App() {
     } else if (list.length && (e.key === 'Enter' || e.key === 'Tab')) {
       e.preventDefault();
       if (!e.repeat) tagNote(list[highlight()] ?? list[0]);
-    } else if (e.key === 'Enter' && !e.repeat) void sendCopilot();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!e.repeat) void sendCopilot();
+    }
   }
   const searchResults = createMemo(() => {
     const q = searchQuery().trim().toLowerCase();
@@ -2060,7 +2078,7 @@ export function App() {
         />
         <aside class="copilot-pane editorial" aria-label="Scribe Copilot" style={`width: ${copilotWidth()}px;`}>
           <div class="copilot-header">
-            <span>Scribe Copilot</span>
+            <span>Copilot</span>
             <div>
               <Show when={copilotUndo()?.path === currentPath() && !viewingPhoneLive()}>
                 <button disabled={copilotBusy()} onClick={undoCopilotEdit} title="Undo last tool edit">Undo tool edit</button>
@@ -2071,12 +2089,10 @@ export function App() {
           <div class="copilot-messages" ref={copilotMessagesRef}>
             <Show when={copilotMsgs().length === 0}>
               <div class="cp-intro">
-                <h3>What are you working on?</h3>
-                Ask about a note, your live class or Hindsight. For a second opinion on a passage, select text in Edit mode.
-                <div class="cp-actions">
+                <Show when={selectionOnly()} fallback={<span>Type @ to reference a note</span>}>
                   <button onClick={() => askSelection("Explain this passage.")}>Explain selection</button>
                   <button onClick={() => askSelection("Rewrite more concisely.")}>Make concise</button>
-                </div>
+                </Show>
               </div>
             </Show>
             <For each={copilotMsgs()}>
@@ -2122,10 +2138,6 @@ export function App() {
             </section>
           )}</Show>
           <Show when={copilotNotice()}><div role="status" class="cp-status">{copilotNotice()}</div></Show>
-          <div class="cp-scope">
-            <button aria-pressed={!selectionOnly()} onClick={() => setSelectionOnly(false)}>Chat · can edit</button>
-            <button aria-pressed={selectionOnly()} onClick={() => setSelectionOnly(true)}>Selection · read-only</button>
-          </div>
           <Show when={!selectionOnly() && chatTarget()}>
             <button class="cp-target" title={`Remove target: ${chatTarget()}`} aria-label={`Remove target: ${chatTarget()}`}
               onClick={() => { setChatTarget(''); copilotInputRef?.focus(); }}>
@@ -2144,12 +2156,17 @@ export function App() {
               </div>
             </Show>
             <div class="copilot-input-row">
-              <input
-                ref={copilotInputRef}
-                type="text" role="combobox" aria-autocomplete="list" aria-controls="cp-notes"
-                aria-expanded={!!mention()} aria-activedescendant={matches().length ? `cp-note-${highlight()}` : undefined}
+              <Show when={!selectionOnly()}>
+                <button class="cp-icon cp-add" aria-label="Tag a note" title="Tag a note (@)" onMouseDown={e => e.preventDefault()} onClick={pickNote}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M3 10h14" /></svg>
+                </button>
+              </Show>
+              <textarea
+                rows={1} ref={copilotInputRef}
+                aria-autocomplete="list" aria-controls="cp-notes"
+                aria-activedescendant={matches().length ? `cp-note-${highlight()}` : undefined}
                 aria-label="Copilot prompt"
-                placeholder={selectionOnly() ? "Ask about selected text…" : "Ask or edit · @ to tag a note"}
+                placeholder={selectionOnly() ? "Ask about selection…" : "Ask Copilot…"}
                 value={copilotInput()}
                 onInput={e => { setCopilotInput(e.currentTarget.value); updateMention(e.currentTarget); }}
                 onClick={e => updateMention(e.currentTarget)}
@@ -2157,9 +2174,22 @@ export function App() {
                 onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMention(e.currentTarget); }}
                 onKeyDown={promptKey}
               />
-              <button class="orb-send-btn" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
-                {copilotBusy() ? "…" : "Send"}
+              <Show when={!selectionOnly()}>
+                <button class="cp-icon" aria-label="Open recording studio" title="Open recording studio" onClick={() => openNewRecordingStudio()}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="1.5" width="6" height="11" rx="3" fill="currentColor" stroke="none"/><path d="M4 9a6 6 0 0 0 12 0M10 15v3"/></svg>
+                </button>
+              </Show>
+              <button class="orb-send-btn cp-icon" aria-label="Send message" title="Send (Enter) · New line (Shift+Enter)" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
+                <Show when={!copilotBusy()} fallback="…">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17V3M3.5 9.5 10 3l6.5 6.5" /></svg>
+                </Show>
               </button>
+            </div>
+            <div class="cp-scope">
+              <button aria-pressed={!selectionOnly()} onClick={() => { setSelectionOnly(false); copilotInputRef?.focus(); }}>Chat</button>
+              <span>·</span>
+              <button aria-pressed={selectionOnly()} onClick={() => { setSelectionOnly(true); copilotInputRef?.focus(); }}>Selection</button>
+              <span>·</span><span>{selectionOnly() ? 'Read-only' : 'Can edit'}</span>
             </div>
           </div>
         </aside>

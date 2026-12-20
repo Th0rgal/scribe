@@ -91,7 +91,7 @@ export async function geometry(page, scale) {
   assert.equal(await heading.textContent(), 'Untitled Note');
   await key('Control+k');
   const pane = page.locator('.copilot-pane');
-  await page.locator('.copilot-pane input:focus').waitFor();
+  await page.locator('.copilot-pane textarea:focus').waitFor();
   await settle();
   await click(2, 'S');
   const before = await pane.boundingBox();
