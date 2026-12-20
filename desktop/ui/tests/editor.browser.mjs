@@ -7,7 +7,7 @@ import { createServer } from 'vite';
 const passage = 'Café 👩🏽‍💻 é 東京';
 const markdown = ['Start', `[link](https://example.invalid/${'long'.repeat(120)}) **formatted**`, passage, 'Last line', ''].join('\n');
 const server = await createServer({
-  server: { host: '127.0.0.1', port: 0, hmr: false },
+  server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false },
   optimizeDeps: { include: [] },
   plugins: [{
     name: 'editor-test-probe',
@@ -45,6 +45,10 @@ try {
     const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await key('Control+/');
     await page.locator('.cm-content:focus').waitFor();
+    assert.equal(await line(1).textContent(), markdown.split('\n')[1]);
+    await key('Control+/');
+    await settle();
+    assert.ok(await editor.isVisible());
     assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
     const first = await line(0).boundingBox(), last = await line(3).boundingBox();
     await page.mouse.move(first.x + 2, first.y + first.height / 2);

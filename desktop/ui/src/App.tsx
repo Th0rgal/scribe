@@ -420,9 +420,11 @@ export function App() {
   createEffect(() => {
     if (canvasView() !== 'note' && focusMode()) toggleFocus();
   });
+  const showingSource = () => mode() === 'edit' && raw();
   function toggleRaw() {
-    setRaw(!raw());
-    editorApi?.focus();
+    setRaw(!showingSource());
+    if (mode() === 'preview') toggleMode();
+    else editorApi?.focus();
   }
   createEffect(() => {
     const view = editor()?.view;
@@ -1182,8 +1184,14 @@ export function App() {
     };
     document.addEventListener('pointerdown', closeOptions, true);
     onCleanup(() => document.removeEventListener('pointerdown', closeOptions, true));
+    // Capture before CodeMirror's Mod-/ comment binding can consume the key.
     const focusShortcut = (e: KeyboardEvent) => {
-      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd' && canvasView() === 'note') {
+      if (e.defaultPrevented || e.isComposing || !(e.ctrlKey || e.metaKey) || canvasView() !== 'note') return;
+      if (e.key === '/' && !e.altKey && currentPath() && !viewingPhoneLive()) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) toggleRaw();
+      } else if (e.shiftKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) toggleFocus();
@@ -1219,10 +1227,7 @@ export function App() {
       // CodeMirror already handled this key (e.g. Ctrl+F opens its in-note search).
       if (e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key === "/") {
-        e.preventDefault();
-        toggleMode();
-      } else if (mod && e.key.toLowerCase() === "b") {
+      if (mod && e.key.toLowerCase() === "b") {
         e.preventDefault();
         if (focusMode()) toggleFocus();
         else toggleSidebar();
@@ -1659,7 +1664,7 @@ export function App() {
                 <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9 3Q9 11 1 11Q9 11 9 19Q9 11 17 11Q9 11 9 3ZM16 1V7M13 4H19"/></svg>
                 <span>Copilot</span>
               </button>
-              <button class="mode-btn" onClick={toggleMode} title={mode() === 'preview' ? 'Edit (⌘/)' : 'Preview (⌘/)'} aria-label={mode() === 'preview' ? 'Edit' : 'Preview'}>
+              <button class="mode-btn" onClick={toggleMode} title={mode() === 'preview' ? 'Edit' : 'Preview'} aria-label={mode() === 'preview' ? 'Edit' : 'Preview'}>
                 <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
                   <path d={mode() === 'preview' ? 'M3 17l1-4L15 2l3 3L7 16zM12 5l3 3' : 'M1 10Q10 -3 19 10Q10 23 1 10ZM13 10a3 3 0 1 1-6 0a3 3 0 1 1 6 0'}/>
                 </svg>
@@ -1668,7 +1673,7 @@ export function App() {
                 <details class="note-options" ref={options}>
                   <summary title="Note options" aria-label="Note options">···</summary>
                   <div onClick={() => { if (options) options.open = false; }}>
-                    <button onClick={() => { toggleRaw(); if (mode() === 'preview') toggleMode(); }}>{raw() ? 'Live preview' : 'Raw Markdown'}</button>
+                    <button onClick={toggleRaw} aria-keyshortcuts="Meta+/ Control+/">{showingSource() ? 'Live preview' : 'Raw Markdown'} <kbd>⌘/</kbd></button>
                     <button onClick={toggleFocus}>{focusMode() ? 'Exit focus' : 'Focus mode'} <kbd>⌘⇧D</kbd></button>
                     <button onClick={() => setStats(!stats())}>{stats() ? 'Hide' : 'Show'} statistics</button>
                     <button class="danger" onClick={() => deleteNoteByPath(currentPath()!)}>Delete note…</button>
