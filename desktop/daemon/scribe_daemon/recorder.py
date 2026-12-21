@@ -137,7 +137,8 @@ class DesktopRecorder:
 
     def __init__(self, notes_dir: Path) -> None:
         self.notes_dir = notes_dir
-        self._lock = threading.Lock()
+        # A repeated start returns status() while holding this lock.
+        self._lock = threading.RLock()
         self._recording = False
         self._mic = True
         self._system_audio = True
@@ -245,7 +246,7 @@ class DesktopRecorder:
         # Mix 1 or 2 PCM16 mono streams cleanly into wav_path
         pcm_streams = [bytes(b) for b in buffers if len(b) >= 2]
         if not pcm_streams:
-            mixed = b""
+            raise RuntimeError("No audio captured. Check the selected audio inputs and try again.")
         elif len(pcm_streams) == 1:
             n = len(pcm_streams[0]) - (len(pcm_streams[0]) % 2)
             mixed = pcm_streams[0][:n]

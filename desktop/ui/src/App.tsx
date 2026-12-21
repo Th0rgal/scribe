@@ -28,7 +28,7 @@ interface CopilotMsg {
 }
 
 const copilotToolLabels: Record<string, string> = {
-  note_read_current: "Read the open note",
+  note_read_current: "Read the target note",
   note_edit_current: "Requested a text edit",
   note_replace_current: "Requested a full rewrite",
   note_create: "Requested a new note",
@@ -126,6 +126,9 @@ export function App() {
   const [newNoteFolder, setNewNoteFolder] = createSignal("");
   const [newNoteDraft, setNewNoteDraft] = createSignal("");
   const [recFolder, setRecFolder] = createSignal("");
+  const [recStarting, setRecStarting] = createSignal(false);
+  const [recError, setRecError] = createSignal("");
+  const [savedRecording, setSavedRecording] = createSignal("");
   const [recSource, setRecSource] = createSignal<"desktop" | "phone">("desktop");
   const [folderMenuOpen, setFolderMenuOpen] = createSignal(false);
   const [navHistory, setNavHistory] = createSignal<Array<{ kind: "note" | "file"; path: string }>>([]);
@@ -197,7 +200,14 @@ export function App() {
   // load/save so keystrokes never re-render Solid state or the preview.
   let editorApi: MarkdownEditorApi | undefined;
   let pendingSavePath: string | null = null;
-  let copilotInputRef: HTMLInputElement | undefined;
+  let copilotInputRef: HTMLTextAreaElement | undefined;
+  createEffect(() => {
+    copilotInput(); copilotOpen(); copilotWidth();
+    const input = copilotInputRef;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${input.scrollHeight}px`;
+  });
   let copilotMessagesRef: HTMLDivElement | undefined;
   let fileInputRef: HTMLInputElement | undefined;
   let importTargetFolder = "";
@@ -265,6 +275,63 @@ export function App() {
 
   const allFolders = createMemo(() => collectFolders(treeNodes()));
   const allItems = createMemo(() => flattenItems(treeNodes()));
+  // The sidebar may be filtered. Keep the last complete tree for @ completion.
+  const [noteIndex, setNoteIndex] = createSignal<TreeNode[]>([]);
+  const [chatTarget, setChatTarget] = createSignal('');
+  const [mention, setMention] = createSignal<{ start: number; end: number; query: string }>();
+  const [highlight, setHighlight] = createSignal(0);
+  const matches = createMemo(() => {
+    const token = mention();
+    if (!token || selectionOnly()) return [];
+    const q = token.query.toLowerCase();
+    const notes = query() ? noteIndex() : allItems();
+    return notes.filter(n => n.type === 'note' &&
+      [n.title, n.rel_path].some(s => s?.toLowerCase().includes(q)))
+      .sort((a, b) => Number(!!b.title?.toLowerCase().startsWith(q)) - Number(!!a.title?.toLowerCase().startsWith(q)))
+      .slice(0, 8);
+  });
+  function pickNote() {
+    const input = copilotInputRef;
+    if (!input) return;
+    input.focus();
+    const at = input.selectionStart;
+    setHighlight(0);
+    setMention({ start: at, end: at, query: '' });
+  }
+  function updateMention(input: HTMLTextAreaElement) {
+    const end = input.selectionStart ?? 0;
+    const match = input.value.slice(0, end).match(/(?:^|\s)@([^@\n]*)$/);
+    setHighlight(0);
+    setMention(match && end === input.selectionEnd && !selectionOnly()
+      ? { start: end - match[1].length - 1, end, query: match[1] } : undefined);
+  }
+  function tagNote(note: TreeNode) {
+    const token = mention();
+    if (!token) return;
+    setChatTarget(note.rel_path);
+    setCopilotInput(copilotInput().slice(0, token.start) + copilotInput().slice(token.end));
+    setMention(undefined);
+    copilotInputRef?.focus();
+    copilotInputRef?.setSelectionRange(token.start, token.start);
+  }
+  function promptKey(e: KeyboardEvent) {
+    if (e.isComposing || (e.shiftKey && e.key === 'Enter')) return;
+    const list = matches();
+    if (mention() && e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation(); setMention(undefined);
+    } else if (list.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const i = (highlight() + (e.key === 'ArrowDown' ? 1 : -1) + list.length) % list.length;
+      setHighlight(i);
+      document.getElementById(`cp-note-${i}`)?.scrollIntoView({ block: 'nearest' });
+    } else if (list.length && (e.key === 'Enter' || e.key === 'Tab')) {
+      e.preventDefault();
+      if (!e.repeat) tagNote(list[highlight()] ?? list[0]);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!e.repeat) void sendCopilot();
+    }
+  }
   const searchResults = createMemo(() => {
     const q = searchQuery().trim().toLowerCase();
     const items = allItems();
@@ -367,7 +434,7 @@ export function App() {
   function openNewRecordingStudio(folder = activeFolder()) {
     setViewingPhoneLive(false);
     setSelectedFile(null);
-    setRecFolder(folder);
+    if (!isRecording() && !recStarting() && !isTranscribing()) setRecFolder(folder);
     setCanvasView("new-recording");
   }
 
@@ -420,9 +487,11 @@ export function App() {
   createEffect(() => {
     if (canvasView() !== 'note' && focusMode()) toggleFocus();
   });
+  const showingSource = () => mode() === 'edit' && raw();
   function toggleRaw() {
-    setRaw(!raw());
-    editorApi?.focus();
+    setRaw(!showingSource());
+    if (mode() === 'preview') toggleMode();
+    else editorApi?.focus();
   }
   createEffect(() => {
     const view = editor()?.view;
@@ -487,6 +556,7 @@ export function App() {
       if (!res.ok) return;
       const data = await res.json();
       const nodes: TreeNode[] = data.nodes || [];
+      if (!q) setNoteIndex(flattenItems(nodes));
       setTreeNodes(nodes);
       if (!currentPath() && !selectedFile()) {
         const requestedOpen = new URLSearchParams(window.location.search).get("open");
@@ -874,38 +944,52 @@ export function App() {
   }
 
   async function toggleRecording() {
-    if (isTranscribing()) return;
+    if (isTranscribing() || recStarting()) return;
+    setRecError("");
     if (!isRecording()) {
       if (!recMic() && !recSys()) return;
-      const res = await fetch("/api/record/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mic: recMic(), system_audio: recSys() }),
-      });
-      if (res.ok) {
+      setRecStarting(true);
+      try {
+        const res = await fetch("/api/record/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mic: recMic(), system_audio: recSys() }),
+        });
+        const status = await res.json();
+        if (!res.ok || !status.recording) throw new Error(status.error || "Recorder unavailable");
         setIsRecording(true);
-        setRecElapsed(0);
+        setRecElapsed(Math.floor(status.elapsed_secs || 0));
         clearInterval(recTimer);
         recTimer = window.setInterval(() => setRecElapsed((s) => s + 1), 1000);
+      } catch (error) {
+        setRecError(`Could not start recording: ${error}`);
+      } finally {
+        setRecStarting(false);
       }
     } else {
       clearInterval(recTimer);
       setIsRecording(false);
       setIsTranscribing(true);
-      setSyncText("↻ Transcribing & diarizing...");
+      let saved = "";
       try {
         const res = await fetch("/api/record/stop", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folder: recFolder() }),
         });
-        if (res.ok) {
-          const note = await res.json();
-          await fetchNotes();
-          await openNote(note.rel_path);
-          setMode("preview");
-          setSyncText("● Recording saved & synced");
-        }
+        const note = await res.json();
+        if (!res.ok || !note.rel_path) throw new Error(note.error || "Missing recording path");
+        saved = note.rel_path;
+        setSavedRecording(saved);
+        postToNativeShell({ command: "vault_changed", reveal: saved });
+        const parts = saved.split("/").slice(0, -1);
+        setExpandedFolders(prev => ({ ...prev, ...Object.fromEntries(parts.map((_, i) => [parts.slice(0, i + 1).join("/"), true])) }));
+        await openNote(saved);
+        if (currentPath() !== saved) throw new Error("Could not open recording");
+        setMode("preview");
+        await fetchNotes();
+      } catch (error) {
+        setRecError(saved ? `Saved locally · ${saved}. ${error}` : `Recording save not confirmed: ${error}`);
       } finally {
         setIsTranscribing(false);
       }
@@ -915,6 +999,8 @@ export function App() {
   createEffect(() => {
     currentPath(); canvasView(); viewingPhoneLive();
     setCopilotContext(n => n + 1);
+    setChatTarget('');
+    setMention(undefined);
     setCopilotReview(undefined);
     setCopilotNotice("");
   });
@@ -955,9 +1041,12 @@ export function App() {
     const selection = only ? copilotRange() : undefined;
     if (only && !selection?.text.trim()) return setCopilotNotice("Select text in Edit mode first.");
     const context = copilotContext();
-    const path = viewingPhoneLive() || canvasView() !== "note" ? null : currentPath();
+    const target = only ? '' : chatTarget();
+    const path = target || (viewingPhoneLive() || canvasView() !== 'note' ? null : currentPath());
+    const content = target ? `${q}\n\n@${target}` : q;
     const doc = editorApi?.view.state.doc;
-    const next: CopilotMsg[] = [...copilotMsgs(), { role: "user", content: q, context, selection }];
+    const next: CopilotMsg[] = [...copilotMsgs(), { role: "user", content, context, selection }];
+    setMention(undefined);
     setCopilotMsgs(next);
     if (prompt === copilotInput()) setCopilotInput("");
     setCopilotNotice("");
@@ -971,7 +1060,8 @@ export function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(only ? { prompt: q, selection: selection!.text } : {
           messages: next.filter(m => !m.selection && !m.error && m.context === context)
-            .map(({ role, content }) => ({ role, content })), current_path: path,
+            .map(({ role, content }) => ({ role, content })),
+          current_path: path,
         }),
       });
       if (only && [404, 405, 501].includes(res.status)) throw new Error("Update the daemon for read-only selection prompts.");
@@ -1182,8 +1272,14 @@ export function App() {
     };
     document.addEventListener('pointerdown', closeOptions, true);
     onCleanup(() => document.removeEventListener('pointerdown', closeOptions, true));
+    // Capture before CodeMirror's Mod-/ comment binding can consume the key.
     const focusShortcut = (e: KeyboardEvent) => {
-      if (!e.isComposing && (e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd' && canvasView() === 'note') {
+      if (e.defaultPrevented || e.isComposing || !(e.ctrlKey || e.metaKey) || canvasView() !== 'note') return;
+      if (e.key === '/' && !e.altKey && currentPath() && !viewingPhoneLive()) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.repeat) toggleRaw();
+      } else if (e.shiftKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
         e.stopPropagation();
         if (!e.repeat) toggleFocus();
@@ -1219,10 +1315,7 @@ export function App() {
       // CodeMirror already handled this key (e.g. Ctrl+F opens its in-note search).
       if (e.defaultPrevented) return;
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key === "/") {
-        e.preventDefault();
-        toggleMode();
-      } else if (mod && e.key.toLowerCase() === "b") {
+      if (mod && e.key.toLowerCase() === "b") {
         e.preventDefault();
         if (focusMode()) toggleFocus();
         else toggleSidebar();
@@ -1659,7 +1752,7 @@ export function App() {
                 <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M9 3Q9 11 1 11Q9 11 9 19Q9 11 17 11Q9 11 9 3ZM16 1V7M13 4H19"/></svg>
                 <span>Copilot</span>
               </button>
-              <button class="mode-btn" onClick={toggleMode} title={mode() === 'preview' ? 'Edit (⌘/)' : 'Preview (⌘/)'} aria-label={mode() === 'preview' ? 'Edit' : 'Preview'}>
+              <button class="mode-btn" onClick={toggleMode} title={mode() === 'preview' ? 'Edit' : 'Preview'} aria-label={mode() === 'preview' ? 'Edit' : 'Preview'}>
                 <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
                   <path d={mode() === 'preview' ? 'M3 17l1-4L15 2l3 3L7 16zM12 5l3 3' : 'M1 10Q10 -3 19 10Q10 23 1 10ZM13 10a3 3 0 1 1-6 0a3 3 0 1 1 6 0'}/>
                 </svg>
@@ -1668,7 +1761,7 @@ export function App() {
                 <details class="note-options" ref={options}>
                   <summary title="Note options" aria-label="Note options">···</summary>
                   <div onClick={() => { if (options) options.open = false; }}>
-                    <button onClick={() => { toggleRaw(); if (mode() === 'preview') toggleMode(); }}>{raw() ? 'Live preview' : 'Raw Markdown'}</button>
+                    <button onClick={toggleRaw} aria-keyshortcuts="Meta+/ Control+/">{showingSource() ? 'Live preview' : 'Raw Markdown'} <kbd>⌘/</kbd></button>
                     <button onClick={toggleFocus}>{focusMode() ? 'Exit focus' : 'Focus mode'} <kbd>⌘⇧D</kbd></button>
                     <button onClick={() => setStats(!stats())}>{stats() ? 'Hide' : 'Show'} statistics</button>
                     <button class="danger" onClick={() => deleteNoteByPath(currentPath()!)}>Delete note…</button>
@@ -1697,6 +1790,11 @@ export function App() {
           </div>
         </header>
 
+        <Show when={recError()}>
+          <div class="recording-card" role="alert"><div class="recording-top">
+            <span>{recError()}</span><button class="icon-btn" onClick={() => setRecError("")}>Dismiss</button>
+          </div></div>
+        </Show>
         <Show when={canvasView() === "new-note"}>
           <section class="orb-composer-stage">
             <div class="orb-composer-wrap">
@@ -1830,6 +1928,9 @@ export function App() {
             <>
               <Show when={audioPath() || detectedSpeakers().length > 0}>
                 <div class="recording-card">
+                  <Show when={savedRecording() && savedRecording() === currentPath()}>
+                    <span role="status" class="orb-composer-hint">Saved locally · {savedRecording()}</span>
+                  </Show>
                   <Show when={audioPath()}>
                     {(ap) => <audio controls src={`/api/audio/${encodeFilePath(ap())}`} />}
                   </Show>
@@ -1977,7 +2078,7 @@ export function App() {
         />
         <aside class="copilot-pane editorial" aria-label="Scribe Copilot" style={`width: ${copilotWidth()}px;`}>
           <div class="copilot-header">
-            <span>Scribe Copilot</span>
+            <span>Copilot</span>
             <div>
               <Show when={copilotUndo()?.path === currentPath() && !viewingPhoneLive()}>
                 <button disabled={copilotBusy()} onClick={undoCopilotEdit} title="Undo last tool edit">Undo tool edit</button>
@@ -1988,12 +2089,10 @@ export function App() {
           <div class="copilot-messages" ref={copilotMessagesRef}>
             <Show when={copilotMsgs().length === 0}>
               <div class="cp-intro">
-                <h3>What are you working on?</h3>
-                Ask about a note, your live class or Hindsight. For a second opinion on a passage, select text in Edit mode.
-                <div class="cp-actions">
+                <Show when={selectionOnly()} fallback={<span>Type @ to reference a note</span>}>
                   <button onClick={() => askSelection("Explain this passage.")}>Explain selection</button>
                   <button onClick={() => askSelection("Rewrite more concisely.")}>Make concise</button>
-                </div>
+                </Show>
               </div>
             </Show>
             <For each={copilotMsgs()}>
@@ -2039,23 +2138,59 @@ export function App() {
             </section>
           )}</Show>
           <Show when={copilotNotice()}><div role="status" class="cp-status">{copilotNotice()}</div></Show>
-          <div class="cp-scope">
-            <button aria-pressed={!selectionOnly()} onClick={() => setSelectionOnly(false)}>Chat · can edit</button>
-            <button aria-pressed={selectionOnly()} onClick={() => setSelectionOnly(true)}>Selection · read-only</button>
-          </div>
-          <div class="copilot-input-row">
-            <input
-              ref={copilotInputRef}
-              type="text"
-              aria-label="Copilot prompt"
-              placeholder={selectionOnly() ? "Ask about selected text…" : "Ask or edit this note…"}
-              value={copilotInput()}
-              onInput={(e) => setCopilotInput(e.currentTarget.value)}
-              onKeyDown={(e) => e.key === "Enter" && !e.isComposing && sendCopilot()}
-            />
-            <button class="orb-send-btn" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
-              {copilotBusy() ? "…" : "Send"}
+          <Show when={!selectionOnly() && chatTarget()}>
+            <button class="cp-target" title={`Remove target: ${chatTarget()}`} aria-label={`Remove target: ${chatTarget()}`}
+              onClick={() => { setChatTarget(''); copilotInputRef?.focus(); }}>
+              <span>@{chatTarget()}</span> ×
             </button>
+          </Show>
+          <div class="cp-composer">
+            <Show when={mention() && !selectionOnly()}>
+              <div id="cp-notes" class="cp-notes" role="listbox" aria-label="Tag a note" onMouseDown={e => e.preventDefault()}>
+                <For each={matches()} fallback={<small>No matching notes</small>}>{(note, i) => (
+                  <button type="button" role="option" tabindex="-1" id={`cp-note-${i()}`} aria-selected={highlight() === i()}
+                    title={note.rel_path} onClick={() => tagNote(note)}>
+                    <span>{note.title || note.name}</span><small>{note.rel_path}</small>
+                  </button>
+                )}</For>
+              </div>
+            </Show>
+            <div class="copilot-input-row">
+              <Show when={!selectionOnly()}>
+                <button class="cp-icon cp-add" aria-label="Tag a note" title="Tag a note (@)" onMouseDown={e => e.preventDefault()} onClick={pickNote}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14M3 10h14" /></svg>
+                </button>
+              </Show>
+              <textarea
+                rows={1} ref={copilotInputRef}
+                aria-autocomplete="list" aria-controls="cp-notes"
+                aria-activedescendant={matches().length ? `cp-note-${highlight()}` : undefined}
+                aria-label="Copilot prompt"
+                placeholder={selectionOnly() ? "Ask about selection…" : "Ask Copilot…"}
+                value={copilotInput()}
+                onInput={e => { setCopilotInput(e.currentTarget.value); updateMention(e.currentTarget); }}
+                onClick={e => updateMention(e.currentTarget)}
+                onBlur={() => setMention(undefined)}
+                onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) updateMention(e.currentTarget); }}
+                onKeyDown={promptKey}
+              />
+              <Show when={!selectionOnly()}>
+                <button class="cp-icon" aria-label="Open recording studio" title="Open recording studio" onClick={() => openNewRecordingStudio()}>
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="1.5" width="6" height="11" rx="3" fill="currentColor" stroke="none"/><path d="M4 9a6 6 0 0 0 12 0M10 15v3"/></svg>
+                </button>
+              </Show>
+              <button class="orb-send-btn cp-icon" aria-label="Send message" title="Send (Enter) · New line (Shift+Enter)" disabled={copilotBusy() || !copilotInput().trim()} onClick={() => sendCopilot()}>
+                <Show when={!copilotBusy()} fallback="…">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 17V3M3.5 9.5 10 3l6.5 6.5" /></svg>
+                </Show>
+              </button>
+            </div>
+            <div class="cp-scope">
+              <button aria-pressed={!selectionOnly()} onClick={() => { setSelectionOnly(false); copilotInputRef?.focus(); }}>Chat</button>
+              <span>·</span>
+              <button aria-pressed={selectionOnly()} onClick={() => { setSelectionOnly(true); copilotInputRef?.focus(); }}>Selection</button>
+              <span>·</span><span>{selectionOnly() ? 'Read-only' : 'Can edit'}</span>
+            </div>
           </div>
         </aside>
       </Show>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 const wrapped = 'North שלום עולם ' + 'café 東京 مرحبا '.repeat(9) + 'target é 👩🏽‍💻 שלום South';
-const rows = ['Anchor point', wrapped, '', '- [ ] Verify', '', 'Inline $x^2$ math', '',
+const rows = ['Anchor point', wrapped, '', '- [ ] Verify', '# Untitled Note', 'Inline $x^2$ math', '',
   ...Array.from({ length: 480 }, (_, i) => `Paragraph ${i} — ${i % 7 ? 'text' : wrapped}`), 'Finish'];
 const markdown = rows.join('\n');
 
@@ -69,18 +69,29 @@ export async function geometry(page, scale) {
   await key('Control+Home');
   for (const mode of ['Raw Markdown', 'Live preview']) {
     await page.getByLabel('Note options').click();
-    await page.getByText(mode, { exact: true }).click();
+    await page.locator('.note-options button').filter({ hasText: mode }).click();
     await settle();
     assert.equal(await task.count(), mode === 'Raw Markdown' ? 0 : 1);
     await click(2, 'S');
   }
-  await key('Control+/');
+  const heading = page.locator('.cm-content .cm-line').nth(4);
+  assert.equal(await heading.textContent(), 'Untitled Note');
+  await key('Meta+/');
+  await settle();
+  assert.equal(await heading.textContent(), '# Untitled Note');
+  await click(1, 'c');
+  assert.equal(await heading.textContent(), '# Untitled Note');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
   await page.locator('.mode-preview .preview').waitFor();
   await key('Control+/');
   await page.locator('.cm-content:focus').waitFor();
+  assert.equal(await heading.textContent(), '# Untitled Note');
+  await key('Control+/');
+  await settle();
+  assert.equal(await heading.textContent(), 'Untitled Note');
   await key('Control+k');
   const pane = page.locator('.copilot-pane');
-  await page.locator('.copilot-pane input:focus').waitFor();
+  await page.locator('.copilot-pane textarea:focus').waitFor();
   await settle();
   await click(2, 'S');
   const before = await pane.boundingBox();
@@ -100,7 +111,7 @@ export async function geometry(page, scale) {
   for (const reason of ['orb:window-focus', 'blur', 'pointercancel']) {
     if (reason === 'pointercancel') {
       await page.getByLabel('Note options').click();
-      await page.getByText('Raw Markdown', { exact: true }).click();
+      await page.locator('.note-options button').filter({ hasText: 'Raw Markdown' }).click();
       await page.locator('.cm-content').focus();
     }
     await key('Control+Home');

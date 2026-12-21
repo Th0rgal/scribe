@@ -7,7 +7,7 @@ import { createServer } from 'vite';
 const passage = 'Café 👩🏽‍💻 é 東京';
 const markdown = ['Start', `[link](https://example.invalid/${'long'.repeat(120)}) **formatted**`, passage, 'Last line', ''].join('\n');
 const server = await createServer({
-  server: { host: '127.0.0.1', port: 0, hmr: false },
+  server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false },
   optimizeDeps: { include: [] },
   plugins: [{
     name: 'editor-test-probe',
@@ -33,6 +33,9 @@ try {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (url.pathname === '/api/tree') return route.fulfill({ json: { nodes: ['Journal', 'Notes'].map(folder => ({
+        type: 'folder', name: folder, rel_path: folder, children: [{ type: 'note', title: 'Untitled Note', name: 'My note.md', rel_path: `${folder}/My note.md` }],
+      })) } });
       if (url.pathname === '/api/copilot/selection') prompts.push(route.request().postDataJSON());
       return route.fulfill({ json: url.pathname === '/api/note' ? { markdown, rel_path: 'test.md' } :
         url.pathname === '/api/copilot/selection' ? { readonly: true, reply: 'Résumé 🐈' } : {} });
@@ -45,6 +48,10 @@ try {
     const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await key('Control+/');
     await page.locator('.cm-content:focus').waitFor();
+    assert.equal(await line(1).textContent(), markdown.split('\n')[1]);
+    await key('Control+/');
+    await settle();
+    assert.ok(await editor.isVisible());
     assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
     const first = await line(0).boundingBox(), last = await line(3).boundingBox();
     await page.mouse.move(first.x + 2, first.y + first.height / 2);
@@ -111,7 +118,7 @@ try {
     await page.locator('.cm-content:focus').waitFor();
     assert.equal(await prompt.isVisible(), false);
     await key('Control+k');
-    await page.locator('.copilot-pane input:focus').waitFor();
+    await page.locator('.copilot-pane textarea:focus').waitFor();
     await page.getByLabel('Close Copilot').click();
     await page.locator('.cm-content:focus').waitFor();
     await line(2).click();
@@ -158,6 +165,63 @@ try {
     assert.equal(await line(0).textContent(), 'StartStart');
     await key('Control+z');
     await geometry(page, scale);
+    const input = page.getByLabel('Copilot prompt');
+    await page.locator('.cp-scope button').first().click();
+    await input.fill('First');
+    const single = await input.boundingBox();
+    await key('Shift+Enter');
+    await page.keyboard.type('Second');
+    assert.equal(await input.inputValue(), 'First\nSecond');
+    assert.ok((await input.boundingBox()).height > single.height);
+    await page.getByRole('button', { name: 'Tag a note' }).click();
+    await page.getByRole('option').first().click();
+    assert.equal(await input.inputValue(), 'First\nSecond');
+    await page.locator('.cp-target').click();
+    await input.fill('Review @Un');
+    const choices = page.getByRole('option');
+    assert.equal(await choices.count(), 2);
+    await key('Escape');
+    assert.ok(await input.isVisible());
+    await input.fill('Review @Untitled N');
+    await key('ArrowDown');
+    await key('Enter');
+    assert.equal(await input.inputValue(), 'Review ');
+    const request = page.waitForRequest(r => r.url().endsWith('/api/copilot/chat'));
+    await key('Enter');
+    const payload = (await request).postDataJSON();
+    assert.equal(payload.current_path, 'Notes/My note.md');
+    assert.match(payload.messages.at(-1).content, /Notes\/My note\.md/);
+    await page.locator('.cp-target').click();
+    await input.fill('user@example.org');
+    assert.equal(await choices.count(), 0);
+    await input.fill('Edit @Journal/');
+    await choices.first().click();
+    assert.match(await page.locator('.cp-target').textContent(), /Journal\/My note\.md/);
+    if (index === 0) {
+      const path = 'Journal/Local/recording.md';
+      await page.evaluate(() => {
+        window.nativeEvents = [];
+        window.webkit = { messageHandlers: { leanuiNative: { postMessage: m => window.nativeEvents.push(JSON.parse(m)) } } };
+        window.__SCRIBE_NEW_RECORDING__('Journal/Local');
+      });
+      await page.route('**/api/record/start', r => r.fulfill({ json: { recording: true } }));
+      await page.route('**/api/record/stop', r => {
+        assert.equal(r.request().postDataJSON().folder, 'Journal/Local');
+        return r.fulfill({ json: { rel_path: path } });
+      });
+      await page.route('**/api/note?path=Journal*', r => r.fulfill({ json: {
+        rel_path: path, markdown: '# Recording', audio_rel_path: path.replace('.md', '.wav'),
+      } }));
+      await page.locator('.orb-record-btn').click();
+      await page.locator('.orb-stop-btn').click();
+      await page.getByText(`Saved locally · ${path}`).waitFor();
+      assert.match(await page.locator('.recording-card audio').getAttribute('src'), /recording\.wav$/);
+      assert.equal(await page.evaluate(() => window.nativeEvents.find(e => e.command === 'vault_changed')?.reveal), path);
+      await page.evaluate(() => window.__SCRIBE_NEW_RECORDING__());
+      await page.route('**/api/record/start', r => r.fulfill({ status: 400, json: { error: 'No microphone' } }));
+      await page.locator('.orb-record-btn').click();
+      await page.getByRole('alert').getByText(/No microphone/).waitFor();
+    }
     assert.deepEqual(errors, []);
     await page.close();
   }
