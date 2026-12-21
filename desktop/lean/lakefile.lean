@@ -13,7 +13,7 @@ package «ScribeDesktop» where
   ]
 
 require «lean-ui» from git
-  "https://github.com/lfglabs-dev/lean-ui.git" @ "781983149056f79fbe9303cf4623ee6210fde4f4" / "lean"
+  "https://github.com/lfglabs-dev/lean-ui.git" @ "f909a171c0d2fa1573f38e774de56041b32f34f6" / "lean"
 
 @[default_target]
 lean_lib «ScribeDesktop» where
