@@ -29,6 +29,7 @@ open LeanUI.Kit.SidebarTree
 open LeanUI.Kit.CommandPalette
 open LeanUI.Kit.ContextMenu
 open LeanUI.Kit.AppShell
+open LeanUI.Kit.ShellController
 open LeanUI.Kit.Shaper
 
 -- =============================================================================
@@ -369,6 +370,12 @@ structure LiveApp where
   /-- The host currently sends zero-copy DMA-BUF frames (cleared the moment the renderer can no
       longer import them, see `pollFrame`). -/
   zeroCopyOn : Bool := false
+  /-- Wave R2 shell router. `modalOpen` stays false here: inline rename commits on an outside
+  click, while the palette and context menu use the controller's focus trap. -/
+  shellCtrl : ShellControllerState := {}
+  /-- Previous frame's overlay-scrollbar thumb visibility, so the fade can request the one frame
+  that erases a ghost thumb after opacity hits zero. -/
+  prevThumbVisible : Bool := false
   deriving Inhabited
 
 /-- Zero copy needs both ends: the compositor must offer `zwp_linux_dmabuf_v1` frames *and* the
@@ -396,6 +403,45 @@ private def LiveApp.pointerLogX (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)
 private def LiveApp.pointerLogY (a : LiveApp) : Int := (a.pointerSub.getD (0, 0)).2 / subPerPx
 
 private def LiveApp.stageGrab (a : LiveApp) : Bool := a.grab.any (·.owner == .stage)
+
+/-- Project palette / context-menu / divider flags into the shell router. Inline rename is not a
+shell modal (`modalOpen` stays false) so an outside click still commits it. -/
+private def syncShellFlags (a : LiveApp) : LiveApp :=
+  let s := a.shellCtrl
+  { a with shellCtrl := { s with
+      darkTheme := a.ui.theme.isDark
+      modalOpen := false
+      paletteOpen := a.ui.kitPalette.isOpen
+      contextMenuOpen := a.ui.kitContextMenu.isSome
+      activeDividerDrag := a.ui.shellLayout.resizingDivider } }
+
+/-- Monotonic shell clock. `rawNowMs` may go backwards; `nowMs` never does. -/
+private def advanceShellClock (a : LiveApp) (rawNowMs : Nat) : LiveApp × Nat :=
+  let a := syncShellFlags a
+  let (s, now) := a.shellCtrl.stepClock rawNowMs
+  ({ a with shellCtrl := s, ui := { a.ui with nowMs := now } }, now)
+
+/-- An outside press on the open palette or context menu. The controller closes that layer and
+sets `swallowNextPointerUp` so the matching release cannot become a web-stage click. Call this
+while the overlay is still open. -/
+private def markOutsideOverlayDismiss (a : LiveApp) : LiveApp :=
+  let a := syncShellFlags a
+  if !a.shellCtrl.hasOverlay then a
+  else
+    let (s, tgt) := a.shellCtrl.routePointerDown false false
+    if tgt == .swallowed then { a with shellCtrl := s } else a
+
+/-- Zero-idle frame: coasting, scrollbar fade (including one ghost-thumb removal), or a visible
+spinner. No overflow must not treat a stale `lastScrollMs` as a fade. -/
+private def shellFadeActive (a : LiveApp) (hasOverflow sbDrag : Bool) : Bool :=
+  if !hasOverflow then false
+  else scrollbarFadeActive a.ui.sidebarScrollbar a.ui.nowMs sbDrag a.prevThumbVisible
+
+private def shellFrameDue (a : LiveApp) (hasOverflow sbDrag : Bool) (viewRowsH : Nat) : Bool :=
+  let spinner := a.windowActive &&
+    hasVisibleRunningSidebarRow a.cachedRows a.ui.sidebarScroll.offsetPx viewRowsH
+  needsFrame (needsAnimationTick a.ui.sidebarScroll.coasting (shellFadeActive a hasOverflow sbDrag)
+    spinner false) false false
 
 private def cssCursorToWaylandShape (css : String) : UInt32 :=
   match css with
@@ -603,13 +649,15 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     (a, none)
 
   | .time ms =>
-    ({ a with lastEventMs := ms.toNat }, none)
+    let (a1, now) := advanceShellClock a ms.toNat
+    ({ a1 with lastEventMs := now }, none)
 
   | .modifiers mods =>
     ({ a with modsHeld := mods }, none)
 
   | .windowFocus f =>
-    let a0 := if f then a else cancelGesture { a with modsHeld := 0, webImeCaret := none, committedSyms := [] }
+    let aBlur := { a with shellCtrl := a.shellCtrl.onBlurOrLeave, modsHeld := 0, webImeCaret := none, committedSyms := [] }
+    let a0 := if f then a else cancelGesture aBlur
     let a1 := { a0 with windowActive := f }
     (replayHover a1 sc sbDevW, some vp)
 
@@ -651,7 +699,7 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     let released := webButtons.foldl (fun acc btn =>
       let wvBtn : UInt32 := if btn == 0x111 then 3 else if btn == 0x112 then 2 else 1
       enqueueWebInput acc (.pointerButton (Int32.ofInt wx) (Int32.ofInt wy) wvBtn false mods)) a
-    let a0 := cancelGesture { released with pointerSub := none }
+    let a0 := cancelGesture { released with pointerSub := none, shellCtrl := a.shellCtrl.onBlurOrLeave }
     let a1 := if a.stageGrab && a.windowActive then
         enqueueWebInput (enqueueWebInput a0 (.focus false)) (.focus true)
       else enqueueWebInput a0 (.scroll 0 0 0 5)
@@ -678,7 +726,8 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
         else st.sidebarScrollbar.onPointerLeave
       let sbChanged := sb' != st.sidebarScrollbar
       let dmg : Damage := if hov != st.hoveredHitId || sbChanged then some vp else none
-      let a1 := { a0 with ui := { st with hoveredHitId := hov, sidebarScrollbar := sb', nowMs := a.lastEventMs } }
+      let a1 := (advanceShellClock { a0 with ui := { st with hoveredHitId := hov, sidebarScrollbar := sb' } }
+        a.lastEventMs).1
       let crossed := a.pointerLogX >= sbLogW && lx < sbLogW
       (if crossed then stageMove (enqueueWebInput a1 (.scroll 0 0 0 5)) sc sbDevW x y else a1, dmg)
     else
@@ -688,6 +737,22 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       (a1, if st.hoveredHitId.isSome || sbChanged then some vp else none)
 
   | .pointerButton x y btn down =>
+    let upRoute :=
+      if down then none
+      else
+        let aS := syncShellFlags a
+        let (sUp, tgtUp) := aS.shellCtrl.routePointerUp
+        if tgtUp == .swallowed then
+          -- End the Wayland grab without delivering the release to the web stage.
+          let lx : Int := x / (subPerPx : Int)
+          let st := aS.ui
+          let modalOpen := st.inlineRename.isSome || st.kitContextMenu.isSome || st.kitPalette.isOpen
+          let native := modalOpen || lx < (st.shellLayout.effectiveSidebarWidthPx : Int) ||
+            st.shellLayout.nearDivider lx
+          let (_, grab) := routeButton a.grab (if native then .native else .stage) btn false
+          some ({ aS with shellCtrl := sUp, pointerSub := some (x, y), grab }, none)
+        else none
+    if let some swallowed := upRoute then swallowed else
     let lx : Int := x / (subPerPx : Int)
     let ly : Int := y / (subPerPx : Int)
     let native := modalOpen || lx < sbLogW || st.shellLayout.nearDivider lx
@@ -703,7 +768,8 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     else if let some cm := st.kitContextMenu then
       if down then
         let (nextMenu?, activated?) := ContextMenu.onPointerClick cm vw vh lx ly
-        let aNext := refreshCaches { a0 with ui := { st with kitContextMenu := nextMenu? } }
+        let marked := if nextMenu?.isNone then markOutsideOverlayDismiss a0 else a0
+        let aNext := refreshCaches { marked with ui := { st with kitContextMenu := nextMenu? } }
         match activated? with
         | some it => (executeContextMenuChoice aNext it, some vp)
         | none => (aNext, some vp)
@@ -721,9 +787,9 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
           else if hid == paletteCardHitId then
             (a0, none)
           else
-            (refreshCaches { a0 with ui := reduce st .closePalette }, some vp)
+            (refreshCaches { markOutsideOverlayDismiss a0 with ui := reduce st .closePalette }, some vp)
         | none =>
-          (refreshCaches { a0 with ui := reduce st .closePalette }, some vp)
+          (refreshCaches { markOutsideOverlayDismiss a0 with ui := reduce st .closePalette }, some vp)
       else (a0, none)
     -- 3. Active Inline Rename: click outside commits!
     else if let some ir := st.inlineRename then
@@ -864,7 +930,11 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
   | .scroll x _ dx dy =>
     let lx : Int := x / (subPerPx : Int)
     let finger := rt.wayland.axisSource == 1 || rt.wayland.axisSource == 2
-    if st.kitContextMenu.isNone && st.kitPalette.isOpen then
+    -- Inline rename is a modal for the wheel only (it swallows content scroll) and still commits
+    -- on an outside click, so it is not stored in `shellCtrl.modalOpen`.
+    let wheelShell := { (syncShellFlags a).shellCtrl with modalOpen := st.inlineRename.isSome }
+    let wheelRoute := wheelShell.routeWheel
+    if wheelRoute == .overlay && st.kitPalette.isOpen then
       let filtered := st.kitPalette.filterItems a.cachedPalette
       let kp0 := st.kitPalette.onScroll filtered.size dy
       -- One wheel detent is 1 logical px; `onScroll` only steps after 42px of remainder.
@@ -881,17 +951,20 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
       if kp == st.kitPalette then (a, none)
       else ({ a with ui := { st with kitPalette := kp } },
         if kp.selectedIdx == st.kitPalette.selectedIdx then none else some vp)
-    else if modalOpen || st.shellLayout.resizingDivider then (a, none)
+    else if wheelRoute != .content || st.shellLayout.resizingDivider then (a, none)
     else if lx < sbLogW && !a.stageGrab then
       let contentRowsH := a.cachedRows.size * 32 + 24
       let viewRowsH := max 120 (vh.toNat - 75)
       let limit := contentRowsH - min contentRowsH viewRowsH
       let sp0 := { st.sidebarScroll with limitPx := limit }
-      let sp1 := sp0.applyScrollDelta dy a.lastEventMs finger
+      -- Nothing to scroll: drop offset and coast but keep the configured touchpad / wheel gains.
+      let sp1 := if limit == 0 then sp0.resetKeepingGain else sp0.applyScrollDelta dy a.lastEventMs finger
       let sb1 := st.sidebarScrollbar.onScrollMoved (sp1.offsetSub != st.sidebarScroll.offsetSub || dy != 0) a.lastEventMs
       let a0 := if a.scrollOwner == some .stage then enqueueWebInput a (.scroll 0 0 0 5) else a
-      ({ a0 with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1, nowMs := a.lastEventMs },
-                 scrollOwner := some .native, scrollRemainder := (0, 0) }, some vp)
+      let aStamped := (advanceShellClock
+        { a0 with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1 },
+                  scrollOwner := some .native, scrollRemainder := (0, 0) } a.lastEventMs).1
+      (aStamped, some vp)
     else
       let sp := st.sidebarScroll.onScrollStop false a.lastEventMs
       (webScroll { a with ui := { st with sidebarScroll := sp } } dx dy finger, none)
@@ -912,7 +985,8 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
     let limit := contentRowsH - min contentRowsH viewRowsH
     let sp1 := st.sidebarScroll.setOffsetSub (limit * subPerPx) off
     let sb1 := st.sidebarScrollbar.onScrollMoved true a.lastEventMs
-    ({ a with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1, nowMs := a.lastEventMs } }, some vp)
+    ((advanceShellClock { a with ui := { st with sidebarScroll := sp1, sidebarScrollbar := sb1 } }
+      a.lastEventMs).1, some vp)
 
   | .text utf8 =>
     if let some ir := st.inlineRename then
@@ -956,12 +1030,26 @@ private def routeEvent (rt : Runtime.RuntimeState LiveApp) (a : LiveApp) (ev : E
   | .key sym mods state =>
     let effMods := if mods != 0 then mods else nextHeldMods a.modsHeld sym state
     let a0 := { a with modsHeld := nextHeldMods effMods sym state }
+    let hasPreedit :=
+      !st.kitPalette.preedit.isEmpty || (st.inlineRename.any fun ir => !ir.preedit.isEmpty)
+    let (sKey, tgtKey) := (syncShellFlags a0).shellCtrl.routeKey (state != .released) (sym == 0xff1b) hasPreedit
     if state == .released then
-      if a0.committedSyms.contains sym then
+      if tgtKey != .content then
+        if a0.committedSyms.contains sym then
+          ({ a0 with shellCtrl := sKey, committedSyms := a0.committedSyms.erase sym }, none)
+        else ({ a0 with shellCtrl := sKey }, none)
+      else if a0.committedSyms.contains sym then
         ({ a0 with committedSyms := a0.committedSyms.erase sym }, none)
       else if st.webFocused && !modalOpen then
         (enqueueWebInput a0 (.keysym sym false (wpeMods effMods)), none)
       else (a0, none)
+    else if tgtKey == .swallowed then
+      -- Escape peels exactly one shell layer: palette, then context menu. A preedit stays on the
+      -- overlay (`routeKey` returns `.overlay`), and inline rename keeps its own Esc tier.
+      let ui := { st with
+        kitPalette := if sKey.paletteOpen then st.kitPalette else st.kitPalette.close
+        kitContextMenu := if sKey.contextMenuOpen then st.kitContextMenu else none }
+      (refreshCaches { a0 with shellCtrl := sKey, ui }, some vp)
     else
       let shift := (effMods &&& 1) != 0
       let primary := ((effMods &&& 2) != 0 || (effMods &&& 8) != 0) && (effMods &&& 4) == 0
@@ -1625,7 +1713,10 @@ def main (args : List String) : IO UInt32 := do
           let mut dirty := false
           -- A new web frame only repaints the stage: the sidebar stays as it was.
           let mut webDirty := false
-          let nowMs ← IO.monoMsNow
+          let rawNow ← IO.monoMsNow
+          let stepped := advanceShellClock app rawNow
+          app := stepped.1
+          let nowMs := stepped.2
 
           -- Hit regions reflect the last presented layout, including scroll and resize.
           -- Anchor native IME candidates to the actual field, not a fixed window point.
@@ -1771,8 +1862,10 @@ def main (args : List String) : IO UInt32 := do
             let sb' := app.ui.sidebarScrollbar.onScrollMoved moved nowMs
             app := { app with ui := { app.ui with sidebarScroll := sp', sidebarScrollbar := sb' } }
             if moved then dirty := true
-          if app.ui.sidebarScrollbar.needsAnimationTick hasOverflow nowMs sbDrag then
+          if shellFadeActive app hasOverflow sbDrag then
             dirty := true
+          let thumbVisible := app.ui.sidebarScrollbar.opacity hasOverflow nowMs sbDrag > 0
+          app := { app with prevThumbVisible := thumbVisible }
           if app.windowActive && hasVisibleRunningSidebarRow app.cachedRows app.ui.sidebarScroll.offsetPx viewRowsH then
             app := { app with spinnerPhase := (app.spinnerPhase + 1) % 60 }
             dirty := true
@@ -1788,16 +1881,13 @@ def main (args : List String) : IO UInt32 := do
           let viewRowsH := max 120 (vhLog.toNat - 75)
           let hasOverflow := rt.app.cachedRows.size * 32 + 24 > viewRowsH
           let sbDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
-          rt.app.ui.sidebarScroll.coasting ||
-          rt.app.ui.sidebarScrollbar.needsAnimationTick hasOverflow rt.app.ui.nowMs sbDrag ||
-          (rt.app.windowActive && hasVisibleRunningSidebarRow rt.app.cachedRows rt.app.ui.sidebarScroll.offsetPx viewRowsH))
+          shellFrameDue rt.app hasOverflow sbDrag viewRowsH)
         (animationPeriodMs := fun rt =>
           let (_, vhLog) := currentViewportLogical rt
           let viewRowsH := max 120 (vhLog.toNat - 75)
           let hasOverflow := rt.app.cachedRows.size * 32 + 24 > viewRowsH
           let sbDrag := rt.activeScrollbarDrag.any (·.regionId == sidebarScrollId)
-          if rt.app.ui.sidebarScroll.coasting ||
-             rt.app.ui.sidebarScrollbar.needsAnimationTick hasOverflow rt.app.ui.nowMs sbDrag then 16 else 83)
+          if rt.app.ui.sidebarScroll.coasting || shellFadeActive rt.app hasOverflow sbDrag then 16 else 83)
         (focusTraps := fun a =>
           if a.ui.kitContextMenu.isSome then [[]]
           else if a.ui.inlineRename.isSome then [[inlineRenameHitId]]
