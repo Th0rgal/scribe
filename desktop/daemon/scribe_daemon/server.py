@@ -80,6 +80,7 @@ def make_handler(store: NoteStore, syncer: HindsightNoteSyncer, ui_dir: Path, re
                     "folder": syncer.folder_prefix,
                     "hindsight_configured": bool(resolve_hindsight_token()),
                     "last_sync": syncer.last_sync_status,
+                    "tree_revision": syncer.tree_revision,
                 })
                 return
             if path == "/api/notes":

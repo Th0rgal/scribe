@@ -158,10 +158,12 @@ class VoiceRecorderService : Service() {
             context: Context,
             translateMode: Boolean = false,
             langA: String = "English",
-            langB: String = "French"
+            langB: String = "French",
+            folder: String = ""
         ) {
             val intent = Intent(context, VoiceRecorderService::class.java)
                 .setAction(ACTION_START)
+                .putExtra("folder", folder)
                 .putExtra(EXTRA_TRANSLATE_MODE, translateMode)
                 .putExtra(EXTRA_LANG_A, langA)
                 .putExtra(EXTRA_LANG_B, langB)
@@ -293,7 +295,7 @@ class VoiceRecorderService : Service() {
                 translateModeActive = intent.getBooleanExtra(EXTRA_TRANSLATE_MODE, false)
                 translateLangA = intent.getStringExtra(EXTRA_LANG_A) ?: "English"
                 translateLangB = intent.getStringExtra(EXTRA_LANG_B) ?: "French"
-                beginCapture()
+                beginCapture(intent.getStringExtra("folder").orEmpty())
             }
             ACTION_PAUSE -> {
                 if (recording.get()) {
@@ -327,7 +329,7 @@ class VoiceRecorderService : Service() {
         super.onDestroy()
     }
 
-    private fun beginCapture() {
+    private fun beginCapture(folder: String) {
         if (!recording.compareAndSet(false, true)) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -357,7 +359,7 @@ class VoiceRecorderService : Service() {
         )
         MonolithIslandBridge.publish(this, _state.value, 0f)
 
-        workerThread = Thread(::captureAndStreamLoop, "orb-voice-capture").apply { start() }
+        workerThread = Thread({ captureAndStreamLoop(folder) }, "orb-voice-capture").apply { start() }
     }
 
     private fun stopCapture() {
@@ -580,7 +582,7 @@ class VoiceRecorderService : Service() {
         }
     }
 
-    private fun captureAndStreamLoop() {
+    private fun captureAndStreamLoop(folder: String) {
         activeAppContext = applicationContext
         val prefs = getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE)
         val sparkAsrUrl = prefs.getString("spark_asr_url", NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
@@ -1384,6 +1386,7 @@ class VoiceRecorderService : Service() {
 
             // 2. Persist .md + .json IMMEDIATELY so stopping ALWAYS guarantees the note is saved!
             var note = VoiceNote(
+                hindsightDocId = NoteFolders.document(folder, noteId),
                 id = noteId,
                 title = "Scribe Note · $titleTime",
                 createdAtMs = startTimeMs,

@@ -229,6 +229,7 @@ private fun OrbVoiceApp(
     var notes by remember { mutableStateOf<List<VoiceNote>>(emptyList()) }
     var selectedNote by remember { mutableStateOf<VoiceNote?>(null) }
     var activeTab by remember { mutableStateOf(VoiceTab.NOTES) }
+    var folder by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     var searchQuery by remember { mutableStateOf("") }
     var editingNote by remember { mutableStateOf<VoiceNote?>(null) }
     var editingIsNew by remember { mutableStateOf(false) }
@@ -255,6 +256,7 @@ private fun OrbVoiceApp(
     }
 
     val prefs = remember { context.getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE) }
+    var emptyFolders by remember { mutableStateOf(prefs.getStringSet("empty_folders", emptySet()).orEmpty()) }
     var sparkAsrUrl by remember {
         mutableStateOf(prefs.getString("spark_asr_url", NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
             ?: NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
@@ -310,6 +312,10 @@ private fun OrbVoiceApp(
             var pulled = 0
             var pushed = 0
             try {
+                HindsightSyncClient.pullEmptyFolders(token)?.let {
+                    emptyFolders = it
+                    prefs.edit().putStringSet("empty_folders", it).apply()
+                }
                 val remotes = HindsightSyncClient.pullNotes(apiToken = token)
                 pulled = withContext(Dispatchers.IO) {
                     VoiceNoteStore.mergeRemoteNotes(context, remotes)
@@ -336,8 +342,7 @@ private fun OrbVoiceApp(
                     )
                     if (res.ok) {
                         withContext(Dispatchers.IO) {
-                            VoiceNoteStore.saveNote(
-                                context,
+                            VoiceNoteStore.markSyncedIfCurrent(
                                 n.copy(
                                     syncedToSpark = true,
                                     hindsightDocId = res.documentId,
@@ -375,6 +380,12 @@ private fun OrbVoiceApp(
             syncAllWithHindsight(manual = false)
         }
     }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+        if (activeTab == VoiceTab.NOTES && editingNote == null &&
+            orbCfg.hindsightToken.isNotBlank() && System.currentTimeMillis() - lastSyncAllMs > 30_000L) {
+            syncAllWithHindsight()
+        }
+    }
     LaunchedEffect(activeTab) {
         if (activeTab == VoiceTab.NOTES) {
             reloadNotes()
@@ -393,7 +404,7 @@ private fun OrbVoiceApp(
     }
 
     fun startActiveModeCapture() {
-        VoiceRecorderService.startRecording(context = context)
+        VoiceRecorderService.startRecording(context = context, folder = folder)
     }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -508,6 +519,7 @@ private fun OrbVoiceApp(
                         return base.copy(
                             title = cleanTitle.ifBlank { "Untitled Note" },
                             body = bodyStr,
+                            syncedToSpark = false,
                             summary = VoiceNoteStore.extractSummary(bodyStr),
                             updatedAtMs = System.currentTimeMillis()
                         )
@@ -525,11 +537,14 @@ private fun OrbVoiceApp(
                         if (base != null) {
                             if (wasNew && t.isBlank() && b.isBlank()) {
                                 reloadNotes()
-                            } else if (dirty || !File(base.jsonPath).exists()) {
-                                val updated = buildUpdatedNote(base, t, b)
+                            } else if (dirty || !base.syncedToSpark || !File(base.jsonPath).exists()) {
+                                // Closing cancels the editor's delayed push, even if the disk save finished.
+                                val updated = if (dirty) buildUpdatedNote(base, t, b) else base
                                 scope.launch {
-                                    withContext(Dispatchers.IO) {
-                                        VoiceNoteStore.saveNote(context, updated)
+                                    if (dirty || !File(base.jsonPath).exists()) {
+                                        withContext(Dispatchers.IO) {
+                                            VoiceNoteStore.saveNote(context, updated)
+                                        }
                                     }
                                     reloadNotes()
                                     val md = VoiceNoteStore.renderTextNoteMarkdown(updated)
@@ -544,8 +559,7 @@ private fun OrbVoiceApp(
                                         )
                                         if (res.ok) {
                                             withContext(Dispatchers.IO) {
-                                                VoiceNoteStore.saveNote(
-                                                    context,
+                                                VoiceNoteStore.markSyncedIfCurrent(
                                                     updated.copy(
                                                         syncedToSpark = true,
                                                         hindsightDocId = res.documentId,
@@ -568,7 +582,7 @@ private fun OrbVoiceApp(
                     }
 
                     // Debounced auto-save to disk (250ms) and Hindsight sync (2.5s) — never races per keystroke
-                    LaunchedEffect(curEdit.id, editTitle, editBody, editDirty) {
+                    LaunchedEffect(curEdit.id, editTitle, editBody) {
                         if (!editDirty) return@LaunchedEffect
                         if (editingIsNew && editTitle.isBlank() && editBody.isBlank()) return@LaunchedEffect
                         delay(250)
@@ -598,7 +612,7 @@ private fun OrbVoiceApp(
                                     syncedContentHash = HindsightSyncClient.sha256(md)
                                 )
                                 withContext(Dispatchers.IO) {
-                                    VoiceNoteStore.saveNote(context, synced)
+                                    VoiceNoteStore.markSyncedIfCurrent(synced)
                                 }
                                 if (editingNote?.id == synced.id) {
                                     editingNote = synced
@@ -623,6 +637,12 @@ private fun OrbVoiceApp(
                             editDirty = true
                         },
                         onBack = { flushAndCloseEditor() },
+                        onShare = {
+                            val text = VoiceNoteStore.renderTextNoteMarkdown(curEdit.copy(title = editTitle, body = editBody))
+                            val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                                .putExtra(Intent.EXTRA_TEXT, text)
+                            context.startActivity(Intent.createChooser(send, "Share Markdown"))
+                        },
                         onDelete = {
                             val toDelete = curEdit
                             editingNote = null
@@ -636,22 +656,23 @@ private fun OrbVoiceApp(
                         }
                     )
                 } else {
-                    val filtered = remember(notes, searchQuery) {
+                    BackHandler(folder.isNotEmpty() || searchQuery.isNotEmpty()) {
+                        if (searchQuery.isNotEmpty()) searchQuery = "" else folder = NoteFolders.parent(folder)
+                    }
+                    val filtered = remember(notes, searchQuery, folder) {
                         val q = searchQuery.trim().lowercase()
-                        if (q.isEmpty()) notes
+                        if (q.isEmpty()) notes.filter { it.folder == folder }
                         else notes.filter {
-                            it.title.lowercase().contains(q) ||
+                            it.folder.lowercase().contains(q) || it.title.lowercase().contains(q) ||
                                 it.summary.lowercase().contains(q) ||
                                 it.body.lowercase().contains(q)
                         }
                     }
-                    val activeSttLabel = if (orbCfg.useElevenLabs) {
-                        "ElevenLabs Scribe v2"
-                    } else {
-                        LocalAsrEngine.AsrModel.fromId(orbCfg.localAsrModel).label
-                    }
                     ScribeNotesListScreen(
                         notes = filtered,
+                        folder = folder,
+                        children = NoteFolders.children(notes.map { it.folder } + emptyFolders, folder),
+                        onFolder = { folder = it; searchQuery = "" },
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
                         onSelectNote = { note ->
@@ -671,6 +692,7 @@ private fun OrbVoiceApp(
                             val dir = VoiceNoteStore.notesDir(context)
                             val now = System.currentTimeMillis()
                             val fresh = VoiceNote(
+                                hindsightDocId = NoteFolders.document(folder, id),
                                 id = id,
                                 title = "",
                                 createdAtMs = now,
@@ -700,8 +722,7 @@ private fun OrbVoiceApp(
                         isSyncing = isSyncingAll,
                         isDark = isDarkTheme,
                         isCoverScreen = isCoverScreen,
-                        cameraSafeEndPadding = cameraSafeEndPadding,
-                        activeSttLabel = activeSttLabel
+                        cameraSafeEndPadding = cameraSafeEndPadding
                     )
                 }
             } else {

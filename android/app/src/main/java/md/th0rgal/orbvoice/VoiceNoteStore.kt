@@ -38,6 +38,9 @@ data class VoiceNote(
     val hindsightDocId: String = "",
     val syncedContentHash: String = ""
 ) {
+    val folder: String
+        get() = NoteFolders.parent(hindsightDocId.removePrefix("scribe/"))
+
     val isTextNote: Boolean
         get() = engineUsed == "text" || (audioPath.isBlank() && segments.isEmpty() && durationMs == 0L)
 }
@@ -76,7 +79,7 @@ object VoiceNoteStore {
 
     fun newNoteId(): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
-        return fmt.format(Date())
+        return fmt.format(Date()) + "_" + java.util.UUID.randomUUID().toString().take(8)
     }
 
     fun formatTimestamp(ms: Long): String {
@@ -196,6 +199,20 @@ object VoiceNoteStore {
             }
         }
         return text
+    }
+
+    // A slow upload must never rewrite a newer draft or recreate a deleted note.
+    fun markSyncedIfCurrent(note: VoiceNote) {
+        synchronized(ioLock) {
+            val file = File(note.jsonPath)
+            if (!file.isFile) return
+            val obj = JSONObject(file.readText())
+            if (obj.optLong("updated_at_ms", obj.optLong("created_at_ms")) != note.updatedAtMs) return
+            obj.put("synced_to_spark", true)
+            obj.put("hindsight_doc_id", note.hindsightDocId)
+            obj.put("synced_content_hash", note.syncedContentHash)
+            writeTextAtomic(file, obj.toString())
+        }
     }
 
     fun saveNote(context: Context, note: VoiceNote) {
@@ -432,6 +449,7 @@ object VoiceNoteStore {
         val existing = loadAllNotes(context)
         val byDocId = existing.filter { it.hindsightDocId.isNotBlank() }.associateBy { it.hindsightDocId }
         val byId = existing.associateBy { it.id }
+        val usedIds = byId.keys.toMutableSet()
         var pulled = 0
 
         for (remote in remotes) {
@@ -441,19 +459,25 @@ object VoiceNoteStore {
                 null
             }
             val local = byDocId[remote.docId]
-                ?: byId[remote.id]
-                ?: phoneLegacyId?.let { byId[it] }
+                ?: byId[remote.id]?.takeIf { it.hindsightDocId.isBlank() }
+                ?: phoneLegacyId?.let { byId[it] }?.takeIf { it.hindsightDocId.isBlank() }
 
             if (local == null) {
                 val (parsedTitle, parsedBody) = parseRemoteMarkdown(remote.markdown, remote.title)
+                // Flat local filenames must distinguish a/b.md from a__b.md.
+                var localId = remote.id
+                while (localId.toByteArray().size > 200 || !usedIds.add(localId) ||
+                    File(dir, "$localId.md").exists() || File(dir, "$localId.json").exists()) {
+                    localId = newNoteId()
+                }
                 val note = VoiceNote(
-                    id = remote.id,
+                    id = localId,
                     title = parsedTitle,
                     createdAtMs = remote.updatedAtMs,
                     durationMs = 0L,
                     audioPath = "",
-                    markdownPath = File(dir, "${remote.id}.md").absolutePath,
-                    jsonPath = File(dir, "${remote.id}.json").absolutePath,
+                    markdownPath = File(dir, "$localId.md").absolutePath,
+                    jsonPath = File(dir, "$localId.json").absolutePath,
                     engineUsed = "text",
                     speakerCount = 0,
                     syncedToSpark = true,

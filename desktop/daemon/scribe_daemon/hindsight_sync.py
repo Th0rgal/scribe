@@ -47,6 +47,8 @@ class HindsightNoteSyncer:
         self.api_url = (api_url or os.environ.get("HINDSIGHT_API_URL") or "https://memory.thomas.md").rstrip("/")
         self.bank_id = (bank_id or os.environ.get("HINDSIGHT_BANK_ID") or "thomas").strip()
         self.folder_prefix = (folder_prefix or os.environ.get("SCRIBE_HINDSIGHT_FOLDER") or "scribe").strip().strip("/")
+        self.tree_revision = 0
+        self._folder_snapshot = None
         self._sync_lock = threading.Lock()
         self.last_sync_status: dict[str, Any] = {}
 
@@ -102,7 +104,28 @@ class HindsightNoteSyncer:
         if not token:
             return {"status": "unconfigured", "reason": "missing HINDSIGHT_API_KEY"}
 
-        doc_id = self.document_id_for(rel_path)
+        return self._retain(token, self.document_id_for(rel_path), rel_path, title, markdown, is_voice)
+
+    def publish_empty_folders(self, root: Path) -> None:
+        # Nonempty note folders travel with document IDs. Never publish private note names.
+        folders = []
+        for directory, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(".tmp")
+                       and not (Path(directory) / d).is_symlink()]
+            if Path(directory) != root and not dirs and not any(
+                f.lower().endswith(".md") and not f.startswith(".") for f in files
+            ):
+                folders.append(Path(directory).relative_to(root).as_posix())
+        snapshot = json.dumps(sorted(folders), ensure_ascii=False)
+        if snapshot == self._folder_snapshot or self.is_private(snapshot):
+            return
+        token = resolve_hindsight_token()
+        if token:
+            # Sibling ID keeps the index out of old clients' note lists.
+            self._retain(token, f"{self.folder_prefix}-folders-v1", "", "Scribe folders", snapshot, False)
+            self._folder_snapshot = snapshot
+
+    def _retain(self, token: str, doc_id: str, rel_path: str, title: str, markdown: str, is_voice: bool) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         tags = ["source:scribe", f"folder:{self.folder_prefix}"]
         if is_voice:
@@ -141,6 +164,8 @@ class HindsightNoteSyncer:
         )
         with urllib.request.urlopen(req, timeout=180) as resp:
             body = self._parse_mcp_response(resp.read().decode("utf-8"))
+        if body.get("error") or (body.get("result") or {}).get("isError"):
+            raise ValueError("Hindsight rejected sync")
         return {
             "status": "synced",
             "bank_id": self.bank_id,
@@ -235,6 +260,7 @@ class HindsightNoteSyncer:
                 pass
             store.write_note(rel, remote_md)
             store.mark_synced(rel, remote_hash, doc_id, now_iso)
+            self.tree_revision += 1
             pulled += 1
         return {"pulled": pulled, "bank": self.bank_id, "folder": self.folder_prefix, "status": "ok"}
 
@@ -254,6 +280,11 @@ class HindsightNoteSyncer:
             pull_res = self.pull_notes(store)
             pushed = 0
             errors = 0
+            try:
+                self.publish_empty_folders(store.notes_dir)
+            except Exception as exc:
+                errors += 1
+                print(f"[scribe-sync] folders failed: {exc}", file=sys.stderr, flush=True)
             for meta in store.list_notes():
                 if not meta["synced"]:
                     try:

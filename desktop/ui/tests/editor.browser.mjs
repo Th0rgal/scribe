@@ -33,6 +33,7 @@ try {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (url.pathname === '/api/health') return route.fulfill({ json: { tree_revision: 1 } });
       if (url.pathname === '/api/tree') return route.fulfill({ json: { nodes: ['Journal', 'Notes'].map(folder => ({
         type: 'folder', name: folder, rel_path: folder, children: [{ type: 'note', title: 'Untitled Note', name: 'My note.md', rel_path: `${folder}/My note.md` }],
       })) } });
@@ -42,6 +43,19 @@ try {
     });
     await page.goto(`${origin}/?open=test.md`);
     await page.locator('.preview').getByText(passage, { exact: false }).first().waitFor();
+    if (index === 0) {
+      await page.evaluate(() => {
+        window.webkit = { messageHandlers: { leanuiNative: { postMessage: msg => {
+          if (JSON.parse(msg).command === 'vault_changed') window.refreshed = true;
+        } } } };
+      });
+      await page.waitForFunction(() => window.refreshed);
+      await page.evaluate(() => Object.defineProperty(navigator, 'share', {
+        value: async ({ text }) => { window.sharedMarkdown = text; },
+      }));
+      await page.locator('.mode-tabs button').filter({ hasText: 'Share' }).click();
+      assert.equal(await page.evaluate(() => window.sharedMarkdown), markdown);
+    }
     const key = k => page.keyboard.press(k);
     const editor = page.locator('.cm-content');
     const line = i => editor.locator('.cm-line').nth(i);

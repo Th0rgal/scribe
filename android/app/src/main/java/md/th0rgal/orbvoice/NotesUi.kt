@@ -30,6 +30,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Article
@@ -88,6 +90,9 @@ import java.util.Locale
 @Composable
 fun ScribeNotesListScreen(
     notes: List<VoiceNote>,
+    folder: String,
+    children: List<String>,
+    onFolder: (String) -> Unit,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onSelectNote: (VoiceNote) -> Unit,
@@ -99,8 +104,7 @@ fun ScribeNotesListScreen(
     isSyncing: Boolean = false,
     isDark: Boolean,
     isCoverScreen: Boolean = false,
-    cameraSafeEndPadding: Dp = 20.dp,
-    activeSttLabel: String = "ElevenLabs Scribe v2"
+    cameraSafeEndPadding: Dp = 20.dp
 ) {
     val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.US) }
 
@@ -121,9 +125,16 @@ fun ScribeNotesListScreen(
                 ),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (folder.isNotEmpty()) {
+                IconButton(onClick = { onFolder(NoteFolders.parent(folder)) }) {
+                    Icon(Icons.Rounded.ArrowBack, "Parent folder", tint = OrbFgStrong)
+                }
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Scribe",
+                    text = folder.substringAfterLast('/').ifEmpty { "Scribe" },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     color = OrbFgStrong,
                     fontFamily = OrbSansFont,
                     fontWeight = FontWeight.SemiBold,
@@ -131,7 +142,11 @@ fun ScribeNotesListScreen(
                     letterSpacing = (-0.6).sp
                 )
                 Text(
-                    text = "${notes.size} notes · $activeSttLabel",
+                    text = when {
+                        searchQuery.isNotBlank() -> "${notes.size} results · All folders"
+                        folder.isEmpty() -> "${children.size} folders · ${notes.size} notes"
+                        else -> folder
+                    },
                     color = OrbFgMuted,
                     fontFamily = OrbSansFont,
                     fontSize = if (isCoverScreen) 11.sp else 12.sp,
@@ -225,6 +240,20 @@ fun ScribeNotesListScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(if (isCoverScreen) 6.dp else 8.dp)
         ) {
+            if (searchQuery.isBlank()) {
+                items(children) { name ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .clickable { onFolder(if (folder.isEmpty()) name else "$folder/$name") }
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, null, tint = OrbFgMuted, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text(name, color = OrbFgStrong, fontSize = 16.sp)
+                    }
+                }
+            }
             items(notes, key = { it.id }) { note ->
                 val displayTitle = note.title
                     .lineSequence()
@@ -289,7 +318,8 @@ fun ScribeNotesListScreen(
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = dateFmt.format(Date(displayTime)),
+                        text = listOfNotNull(note.folder.takeIf { searchQuery.isNotBlank() && it.isNotEmpty() },
+                            dateFmt.format(Date(displayTime))).joinToString(" · "),
                         color = OrbFgSubtle,
                         fontFamily = OrbMonoFont,
                         fontSize = 11.sp
@@ -375,6 +405,7 @@ fun ScribeNoteEditorScreen(
     onTitleChange: (String) -> Unit,
     onBodyChange: (String) -> Unit,
     onBack: () -> Unit,
+    onShare: () -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
     // Open new/empty notes in Code (edit) mode; open existing notes in rendered Markdown view
@@ -505,6 +536,10 @@ fun ScribeNoteEditorScreen(
                 }
             }
 
+            IconButton(onClick = onShare, enabled = title.isNotBlank() || body.isNotBlank(),
+                modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.Share, "Share Markdown", tint = OrbFgMuted, modifier = Modifier.size(18.dp))
+            }
             if (onDelete != null) {
                 Spacer(Modifier.width(4.dp))
                 IconButton(

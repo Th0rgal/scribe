@@ -141,6 +141,25 @@ object HindsightSyncClient {
         }
     }
 
+    // Outside scribe/ so older clients never import this as a note.
+    suspend fun pullEmptyFolders(token: String): Set<String>? = withContext(Dispatchers.IO) {
+        val url = "$DEFAULT_API_URL/v1/default/banks/$DEFAULT_BANK/documents/scribe-folders-v1"
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            if (conn.responseCode != 200) return@withContext null
+            val obj = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val paths = JSONArray(obj.optString("original_text").ifBlank { obj.getString("content") })
+            (0 until paths.length()).map { paths.getString(it) }.filter(NoteFolders::valid).toSet()
+        } catch (_: Exception) {
+            null // Keep the last known folders while offline.
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     data class RemoteNote(
         val id: String,
         val docId: String,
@@ -193,7 +212,7 @@ object HindsightSyncClient {
                     val docId = item.optString("id").ifBlank { item.optString("document_id") }
                     if (!docId.startsWith(prefix) || !seen.add(docId)) continue
                     val relPath = docId.removePrefix(prefix).trimStart('/')
-                    if (relPath.isBlank() || relPath.contains("..")) continue
+                    if (!NoteFolders.valid(relPath)) continue
                     val safeId = relPath.removeSuffix(".md").replace("/", "__")
                     val docUrl = "${apiUrl.trimEnd('/')}/v1/default/banks/$bankId/documents/${encodeDocPath(docId)}"
                     val dConn = (URL(docUrl).openConnection() as HttpURLConnection).apply {

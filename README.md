@@ -21,6 +21,16 @@
 
 Every note (unless tagged `#private` / `#nosync` or `sync: false`) is automatically content-address synced (`SHA-256`) into your **`thomas`** Hindsight bank under `document_id = "scribe/<rel_path>"` (`folder_path = "scribe"`), so all notes are backed up and queryable by your assistants without cluttering the editor with a Hindsight or Notion browser.
 
+### Folders and sharing
+
+Create folders on desktop under `~/Notes`. Android shows the same hierarchy inside Scribe after sync. Open a folder before writing or recording to save there. Search covers all folders and shows the path for each match. Quick capture from outside the app still goes to the root. Android keeps its local audio and metadata files in their existing storage location.
+
+Desktop publishes empty folder paths in a separate `scribe-folders-v1` document. Android caches those paths for offline use. Hidden folders, private notes and audio files stay local. Sync does not propagate deletions or remove old paths after a rename.
+
+For a small library, try `Ideas/` for drafts and voice notes, one `Todo.md` checklist, and `Docs/` for reference notes, diagrams and equations. These are suggestions. Scribe does not reorganize existing files.
+
+Share sends the open note as Markdown text through the system share sheet. Desktop copies the Markdown to the clipboard when the share sheet is unavailable. The recipient gets a snapshot without access to the rest of the library.
+
 ## The Verity Lean Stack
 
 `scribe` is part of **[The Verity Lean Stack](https://veritylabs.dev/tools)** — an open-source Lean 4 toolchain, runtime, compiler, and verified application ecosystem:

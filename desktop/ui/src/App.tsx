@@ -148,6 +148,20 @@ export function App() {
   const [copilotInput, setCopilotInput] = createSignal("");
   const [copilotBusy, setCopilotBusy] = createSignal(false);
   const [copilotUndo, setCopilotUndo] = createSignal<{ path: string; token?: string }>();
+  const [shareLabel, setShareLabel] = createSignal("Share");
+  async function shareNote() {
+    const text = mode() === "edit" && editorApi ? editorApi.getDoc() : markdown();
+    try {
+      if (navigator.share) await navigator.share({ title: title(), text });
+      else {
+        await navigator.clipboard.writeText(text);
+        setShareLabel("Copied");
+      }
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") setShareLabel("Share failed");
+    }
+    window.setTimeout(() => setShareLabel("Share"), 2200);
+  }
   const [copilotNotice, setCopilotNotice] = createSignal("");
   const [selectionOnly, setSelectionOnly] = createSignal(false);
   const [copilotReview, setCopilotReview] = createSignal<{ target: CopilotRange; message: CopilotMsg }>();
@@ -1336,6 +1350,20 @@ export function App() {
         triggerImportPicker(activeFolder());
       }
     };
+    // A background pull can finish after the native sidebar's startup scan.
+    // Refresh only the indexes so an open draft and its undo history survive.
+    let revision = 0;
+    const syncTimer = window.setInterval(async () => {
+      try {
+        const response = await fetch("/api/health");
+        if (!response.ok) return;
+        const next = (await response.json()).tree_revision;
+        if (typeof next !== "number" || next === revision) return;
+        revision = next;
+        postToNativeShell({ command: "vault_changed" });
+        await fetchNotes();
+      } catch { /* daemon restarting */ }
+    }, 5000);
     const phoneTimer = window.setInterval(pollPhoneLive, 1000);
     window.addEventListener("keydown", onKeyDown);
     const onBeforeUnload = () => void flushSave();
@@ -1345,6 +1373,7 @@ export function App() {
       window.removeEventListener("keydown", onKeyDown);
       clearInterval(recTimer);
       clearInterval(phoneTimer);
+      clearInterval(syncTimer);
     });
 
     fetchNotes();
@@ -1743,6 +1772,12 @@ export function App() {
             </Show>
           </div>
           <div class="mode-tabs">
+            <Show when={canvasView() === "note" && currentPath()}>
+              <button class="mode-btn" onClick={shareNote} title={typeof navigator.share === "function" ? "Share Markdown" : "Copy Markdown to clipboard"}>
+                <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 12V2m-4 4 4-4 4 4M5 9H3v8h14V9h-2"/></svg>
+                <span>{shareLabel()}</span>
+              </button>
+            </Show>
             <Show when={canvasView() === "note" || canvasView() === "phone-live"}>
               <button
                 class={"mode-btn" + (copilotOpen() ? " active" : "")}
