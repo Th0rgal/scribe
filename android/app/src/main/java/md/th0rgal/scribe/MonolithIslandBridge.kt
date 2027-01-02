@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.app.PendingIntent
 import android.content.Context
@@ -16,7 +16,7 @@ import android.os.Bundle
 object MonolithIslandBridge {
     private const val ACTION_UPDATE = "de.mm20.launcher2.action.ISLAND_UPDATE"
     private const val ACTION_DISMISS = "de.mm20.launcher2.action.ISLAND_DISMISS"
-    private const val ISLAND_ID = "md.th0rgal.orbvoice"
+    private const val ISLAND_ID = "md.th0rgal.scribe"
 
     private const val EXTRA_ACTIVE = "monolith.island.active"
     private const val EXTRA_ID = "monolith.island.id"
@@ -99,7 +99,7 @@ object MonolithIslandBridge {
                     putBoolean(EXTRA_SHOW_WAVEFORM, false)
                     putFloat(EXTRA_WAVEFORM_LEVEL, 0f)
                     putString(EXTRA_DETAIL_TITLE, "Scribe · Saving")
-                    putString(EXTRA_DETAIL_TEXT, state.statusMessage.ifBlank { "Saving note to Documents/OrbVoice…" })
+                    putString(EXTRA_DETAIL_TEXT, state.statusMessage.ifBlank { "Saving note to Documents/Scribe…" })
                     putString(EXTRA_COVER_LABEL, "Scribe · Saving")
                 }
                 state.isPaused -> {

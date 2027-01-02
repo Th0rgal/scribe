@@ -7,6 +7,7 @@ import math
 import re
 import shutil
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -32,6 +33,10 @@ class NoteStore:
         state_db.parent.mkdir(parents=True, exist_ok=True)
         self.voiceprints_json = state_db.parent / "voiceprints.json"
         self.conn = sqlite3.connect(str(state_db), check_same_thread=False)
+        self.mutation_lock = threading.RLock()
+        self.history_revision = 0
+        self.conn.execute("CREATE TABLE IF NOT EXISTS removed_paths (path TEXT PRIMARY KEY)")
+        self.conn.execute("CREATE TABLE IF NOT EXISTS removed_documents (id TEXT PRIMARY KEY)")
         self.conn.execute("PRAGMA journal_mode=WAL;")
         self.conn.execute(
             """
@@ -369,7 +374,7 @@ class NoteStore:
         if not clean.endswith(".md"):
             clean += ".md"
         p = (self.notes_dir / clean).resolve()
-        if not str(p).startswith(str(self.notes_dir)):
+        if self.notes_dir not in p.parents:
             raise ValueError("Path escapes notes directory")
         return p
 
@@ -478,7 +483,67 @@ class NoteStore:
             "synced": self._is_synced(rel, md),
         }
 
+    def document_for(self, rel: str) -> Optional[str]:
+        row = self.conn.execute("SELECT document_id FROM sync_state WHERE rel_path = ?", (rel,)).fetchone()
+        return row[0] if row else None
+
+    def retired(self, doc_id: str) -> bool:
+        return bool(self.conn.execute("SELECT 1 FROM removed_documents WHERE id = ?", (doc_id,)).fetchone())
+
+    def path_for(self, doc_id: str, fallback: str) -> str:
+        row = self.conn.execute("SELECT rel_path FROM sync_state WHERE document_id = ?", (doc_id,)).fetchone()
+        return row[0] if row else fallback
+
+    def moved_documents(self, prefix: str) -> dict[str, str]:
+        rows = self.conn.execute("SELECT document_id, rel_path FROM sync_state")
+        return {doc: rel for doc, rel in rows if doc.startswith(prefix + "/") and doc != f"{prefix}/{rel}"
+                and self._safe_path(rel).is_file()}
+
+    def removed(self, rel_path: str) -> bool:
+        """A missing, previously synced file can also mean a file-manager deletion."""
+        p = self._safe_path(rel_path)
+        rel = p.relative_to(self.notes_dir).as_posix()
+        if p.exists():
+            return False
+        if self.conn.execute("SELECT 1 FROM sync_state WHERE rel_path = ?", (rel,)).fetchone():
+            return True
+        return any(self.conn.execute("SELECT 1 FROM removed_paths WHERE path = ?", (part.as_posix(),)).fetchone()
+                   for part in (Path(rel), *Path(rel).parents) if not (self.notes_dir / part).exists())
+
+    def _forget(self, rel: str) -> None:
+        # Keep individual exclusions even if the user later recreates the folder.
+        self.conn.execute("INSERT OR IGNORE INTO removed_paths VALUES (?)", (rel,))
+        match = "rel_path = ? OR instr(rel_path, ? || '/') = 1"
+        self.conn.execute(f"INSERT OR IGNORE INTO removed_documents SELECT document_id FROM sync_state WHERE {match}",
+                          (rel, rel))
+        for table in ("sync_state", "notes_fts"):
+            self.conn.execute(f"INSERT OR IGNORE INTO removed_paths SELECT rel_path FROM {table} WHERE {match}", (rel, rel))
+            self.conn.execute(f"DELETE FROM {table} WHERE {match}", (rel, rel))
+        self.conn.commit()
+
+    def archive_todo(self) -> None:
+        """Keep the last saved checklist from each previous local editing day."""
+        todo = self._safe_path("Todo.md")
+        day = time.strftime("%Y-%m-%d", time.localtime(todo.stat().st_mtime))
+        rel = f"Docs/Todo History/{day}.md"
+        if self._safe_path(rel).exists() or self.removed(rel):
+            return
+        md = todo.read_text(encoding="utf-8")
+        if md.strip():
+            self._write_note(rel, f"# Todo · {day}\n\n" + md.removeprefix("# Todo\n").lstrip("\n"))
+            self.history_revision += 1
+
     def write_note(self, rel_path: str, markdown: str) -> dict:
+        with self.mutation_lock:
+            p = self._safe_path(rel_path)
+            if p == self.notes_dir / "Todo.md" and p.is_file():
+                if p.read_text(encoding="utf-8") == markdown:
+                    return self.read_note(rel_path)
+                if time.localtime(p.stat().st_mtime)[:3] != time.localtime()[:3]:
+                    self.archive_todo()
+            return self._write_note(rel_path, markdown)
+
+    def _write_note(self, rel_path: str, markdown: str) -> dict:
         p = self._safe_path(rel_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".md.tmp")
@@ -501,19 +566,14 @@ class NoteStore:
         return self.write_note(rel, f"# {title}\n\n")
 
     def delete_note(self, rel_path: str) -> None:
-        p = self._safe_path(rel_path)
-        if p.is_file():
-            p.unlink()
-        self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ?", (rel_path,))
-        self.conn.execute("DELETE FROM sync_state WHERE rel_path = ?", (rel_path,))
-        self.conn.commit()
+        self.delete_path(self._safe_path(rel_path).relative_to(self.notes_dir).as_posix())
 
     def safe_any_path(self, rel_path: str) -> Path:
         clean = rel_path.replace("\\", "/").lstrip("/")
         if not clean or ".." in Path(clean).parts:
             raise ValueError("Invalid path")
         p = (self.notes_dir / clean).resolve()
-        if not str(p).startswith(str(self.notes_dir)):
+        if self.notes_dir not in p.parents:
             raise ValueError("Path escapes notes directory")
         return p
 
@@ -640,21 +700,31 @@ class NoteStore:
         }
 
     def rename_path(self, old_rel: str, new_rel: str) -> dict[str, Any]:
-        src = self.safe_any_path(old_rel)
-        dst = self.safe_any_path(new_rel)
-        if not src.exists():
-            raise FileNotFoundError(old_rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        src.rename(dst)
-        new_posix = dst.relative_to(self.notes_dir).as_posix()
-        return {"old_path": old_rel, "new_path": new_posix}
+        with self.mutation_lock:
+            src = self.safe_any_path(old_rel)
+            dst = self.safe_any_path(new_rel)
+            if not src.exists():
+                raise FileNotFoundError(old_rel)
+            if src != dst:
+                if dst.exists():
+                    raise FileExistsError(new_rel)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.rename(dst)
+                old = src.relative_to(self.notes_dir).as_posix()
+                new = dst.relative_to(self.notes_dir).as_posix()
+                # Move the association too. A new document ID would duplicate the
+                # note on other devices and separate it from its original audio.
+                self.conn.execute(
+                    "UPDATE OR REPLACE sync_state SET rel_path = ? || substr(rel_path, length(?) + 1) "
+                    "WHERE rel_path = ? OR instr(rel_path, ? || '/') = 1", (new, old, old, old))
+                self._forget(old)
+            return {"old_path": old_rel, "new_path": dst.relative_to(self.notes_dir).as_posix()}
 
     def delete_path(self, rel_path: str) -> None:
-        p = self.safe_any_path(rel_path)
-        if p.is_dir():
-            shutil.rmtree(p)
-        elif p.is_file():
-            p.unlink()
-        self.conn.execute("DELETE FROM notes_fts WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
-        self.conn.execute("DELETE FROM sync_state WHERE rel_path = ? OR rel_path LIKE ?", (rel_path, f"{rel_path}/%"))
-        self.conn.commit()
+        with self.mutation_lock:
+            p = self.safe_any_path(rel_path)
+            if p.is_dir():
+                shutil.rmtree(p)
+            elif p.is_file():
+                p.unlink()
+            self._forget(p.relative_to(self.notes_dir).as_posix())

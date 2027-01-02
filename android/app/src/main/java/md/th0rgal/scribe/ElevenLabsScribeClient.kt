@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.util.Log
 import md.th0rgal.scribe.realtime.ScribeRealtimeSocket

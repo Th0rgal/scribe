@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
@@ -30,7 +30,7 @@ data class DiarizedTurn(
 }
 
 /**
- * Multi-speaker voice diarization engine for Orb Voice on Motorola Razr 60 Ultra.
+ * Multi-speaker voice diarization engine for Scribe on Motorola Razr 60 Ultra.
  *
  * - Neural tier (preferred): runs WeSpeaker ResNet34-LM (`speaker_embedding_static200.onnx`,
  *   input `feats: [1, 200, 80]` 80-bin Kaldi log-Mel Fbank -> `embs: [1, 256]`) on the
@@ -47,17 +47,14 @@ object SpeakerDiarizer {
     const val MEL_BINS = 80
 
     fun findSpeakerModel(context: Context): File? {
+        val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
         val candidates = listOf(
             File(VoiceNoteStore.modelsDir(context), "speaker_embedding_static200.onnx"),
             File(VoiceNoteStore.modelsDir(context), "speaker_embedding.onnx"),
-            File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                "OrbVoice/models/speaker_embedding_static200.onnx"
-            ),
-            File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                "OrbVoice/models/speaker_embedding.onnx"
-            )
+            File(docs, "Scribe/models/speaker_embedding_static200.onnx"),
+            File(docs, "Scribe/models/speaker_embedding.onnx"),
+            File(docs, "OrbVoice/models/speaker_embedding_static200.onnx"),
+            File(docs, "OrbVoice/models/speaker_embedding.onnx")
         )
         return candidates.firstOrNull { it.exists() && it.canRead() && it.length() > 100_000L }
     }
@@ -100,12 +97,12 @@ object SpeakerDiarizer {
                         } ?: return null
                         l2Normalize(vec)
                         val ms = (System.nanoTime() - t0) / 1_000_000L
-                        Log.d("OrbVoice", "NeuralSpeakerEngine ($backendLabel) emb=${vec.size}d in ${ms}ms")
+                        Log.d("Scribe", "NeuralSpeakerEngine ($backendLabel) emb=${vec.size}d in ${ms}ms")
                         vec
                     }
                 }
             } catch (e: Throwable) {
-                Log.w("OrbVoice", "NeuralSpeakerEngine inference failed: ${e.message}")
+                Log.w("Scribe", "NeuralSpeakerEngine inference failed: ${e.message}")
                 null
             }
         }
@@ -117,7 +114,7 @@ object SpeakerDiarizer {
         companion object {
             fun create(context: Context): NeuralSpeakerEngine? {
                 val modelFile = findSpeakerModel(context) ?: run {
-                    Log.i("OrbVoice", "No speaker_embedding*.onnx found; using CPU MFCC fallback")
+                    Log.i("Scribe", "No speaker_embedding*.onnx found; using CPU MFCC fallback")
                     return null
                 }
                 val env = OrtEnvironment.getEnvironment()
@@ -131,7 +128,7 @@ object SpeakerDiarizer {
                         "qnn_v79_opt3_${modelFile.nameWithoutExtension}_${modelFile.length()}.ctx.onnx"
                     )
                     val useCache = cacheFile.exists() && cacheFile.length() > 10_000L
-                    Log.i("OrbVoice", "Probing Hexagon V79 NPU (Opt3+ShMem): backend=$nativeLibDir/libQnnHtp.so cached=$useCache")
+                    Log.i("Scribe", "Probing Hexagon V79 NPU (Opt3+ShMem): backend=$nativeLibDir/libQnnHtp.so cached=$useCache")
 
                     // When loading a cached context binary, enable Qualcomm FastRPC rpcmem zero-copy shared memory!
                     val attempts = if (useCache) listOf(true, false) else listOf(false)
@@ -167,14 +164,14 @@ object SpeakerDiarizer {
                             val e1 = engine.extractEmbedding(dummy)
                             if (e1 != null) {
                                 Log.i(
-                                    "OrbVoice",
+                                    "Scribe",
                                     "NeuralSpeakerEngine UNLOCKED on $label (${modelFile.name}, cached=$useCache, ctxSize=${cacheFile.length() / 1024}KB)"
                                 )
                                 return engine
                             }
                             engine.close()
                         } catch (e: Throwable) {
-                            Log.w("OrbVoice", "QNN HTP V79 init failed (cached=$useCache, shmem=$useSharedMem): ${e.message}")
+                            Log.w("Scribe", "QNN HTP V79 init failed (cached=$useCache, shmem=$useSharedMem): ${e.message}")
                             if (useCache && !useSharedMem) {
                                 cacheFile.delete()
                             }
@@ -199,12 +196,12 @@ object SpeakerDiarizer {
                         val e1 = engine.extractEmbedding(dummy)
                         val e2 = engine.extractEmbedding(dummy)
                         if (e1 != null && e2 != null) {
-                            Log.i("OrbVoice", "NeuralSpeakerEngine UNLOCKED on Adreno 830 QNN GPU (${modelFile.name})")
+                            Log.i("Scribe", "NeuralSpeakerEngine UNLOCKED on Adreno 830 QNN GPU (${modelFile.name})")
                             return engine
                         }
                         engine.close()
                     } catch (e: Throwable) {
-                        Log.w("OrbVoice", "QNN GPU init failed, falling back to Oryon CPU: ${e.message}")
+                        Log.w("Scribe", "QNN GPU init failed, falling back to Oryon CPU: ${e.message}")
                     }
                 }
 
@@ -216,10 +213,10 @@ object SpeakerDiarizer {
                     }
                     val session = env.createSession(modelFile.absolutePath, opts)
                     val inName = session.inputNames.first()
-                    Log.i("OrbVoice", "NeuralSpeakerEngine loaded on Oryon CPU (${modelFile.name})")
+                    Log.i("Scribe", "NeuralSpeakerEngine loaded on Oryon CPU (${modelFile.name})")
                     NeuralSpeakerEngine(env, session, inName, "WeSpeaker Oryon CPU")
                 } catch (e: Throwable) {
-                    Log.w("OrbVoice", "NeuralSpeakerEngine failed to load: ${e.message}")
+                    Log.w("Scribe", "NeuralSpeakerEngine failed to load: ${e.message}")
                     null
                 }
             }
@@ -534,7 +531,7 @@ object SpeakerDiarizer {
                 centroids.add(emb.copyOf())
                 meanF0.add(f0Hz)
                 totalWeight.add(weight)
-                Log.d("OrbVoice", "SpeakerTracker[$engineName]: init Speaker 1 dim=${emb.size}")
+                Log.d("Scribe", "SpeakerTracker[$engineName]: init Speaker 1 dim=${emb.size}")
                 return 0
             }
 
@@ -567,7 +564,7 @@ object SpeakerDiarizer {
                 bestScore < matchThreshold
 
             Log.d(
-                "OrbVoice",
+                "Scribe",
                 "SpeakerTracker[$engineName]: best=S${bestIdx + 1} score=${"%.2f".format(bestScore)} cos=${"%.2f".format(bestCos)} thresh=$matchThreshold spawn=$canSpawn"
             )
 
@@ -608,7 +605,7 @@ object SpeakerDiarizer {
                 seededNames[centroids.lastIndex] = p.name
             }
             if (seededNames.isNotEmpty()) {
-                Log.i("OrbVoice", "Seeded ${seededNames.size} known voiceprints: ${seededNames.values}")
+                Log.i("Scribe", "Seeded ${seededNames.size} known voiceprints: ${seededNames.values}")
             }
             return seededNames
         }

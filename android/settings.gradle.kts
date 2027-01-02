@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "OrbVoice"
+rootProject.name = "Scribe"
 include(":app")

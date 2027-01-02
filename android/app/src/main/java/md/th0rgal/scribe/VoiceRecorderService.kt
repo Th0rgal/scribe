@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.Manifest
 import android.app.Notification
@@ -61,7 +61,7 @@ data class RecorderState(
 )
 
 /**
- * Closed-phone background foreground service for Orb Voice with real-time multi-speaker
+ * Closed-phone background foreground service for Scribe with real-time multi-speaker
  * voice separation and streaming transcription.
  *
  * - Runs uninterrupted with Motorola Razr 60 Ultra folded shut (`FOREGROUND_SERVICE_TYPE_MICROPHONE`
@@ -70,20 +70,20 @@ data class RecorderState(
  *   and transcribes each utterance as it finishes (DGX Spark `cohere-transcribe` on mesh, or
  *   on-device Android SpeechRecognizer live fallback).
  * - Speakers can be renamed live while recording (`renameLiveSpeaker`).
- * - Saves `.mp3` (via Razr ffmpeg) or hardware AAC `.m4a` + `.md` + `.json` to `Documents/OrbVoice/`.
+ * - Saves `.mp3` (via Razr ffmpeg) or hardware AAC `.m4a` + `.md` + `.json` to `Documents/Scribe/`.
  */
 class VoiceRecorderService : Service() {
 
     companion object {
-        const val ACTION_START = "md.th0rgal.orbvoice.START"
-        const val ACTION_STOP = "md.th0rgal.orbvoice.STOP"
-        const val ACTION_PAUSE = "md.th0rgal.orbvoice.PAUSE"
-        const val ACTION_RESUME = "md.th0rgal.orbvoice.RESUME"
-        const val ACTION_BENCHMARK = "md.th0rgal.orbvoice.BENCHMARK"
+        const val ACTION_START = "md.th0rgal.scribe.START"
+        const val ACTION_STOP = "md.th0rgal.scribe.STOP"
+        const val ACTION_PAUSE = "md.th0rgal.scribe.PAUSE"
+        const val ACTION_RESUME = "md.th0rgal.scribe.RESUME"
+        const val ACTION_BENCHMARK = "md.th0rgal.scribe.BENCHMARK"
         const val EXTRA_TRANSLATE_MODE = "translate_mode"
         const val EXTRA_LANG_A = "lang_a"
         const val EXTRA_LANG_B = "lang_b"
-        private const val CHANNEL_ID = "orb_voice_recorder"
+        private const val CHANNEL_ID = "scribe_recorder"
         private const val NOTIF_ID = 7901
         private const val SAMPLE_RATE = 16000
 
@@ -163,10 +163,10 @@ class VoiceRecorderService : Service() {
         ) {
             val intent = Intent(context, VoiceRecorderService::class.java)
                 .setAction(ACTION_START)
-                .putExtra("folder", folder)
                 .putExtra(EXTRA_TRANSLATE_MODE, translateMode)
                 .putExtra(EXTRA_LANG_A, langA)
                 .putExtra(EXTRA_LANG_B, langB)
+                .putExtra("folder", folder)
             ContextCompat.startForegroundService(context, intent)
         }
 
@@ -314,7 +314,7 @@ class VoiceRecorderService : Service() {
                 stopCapture()
             }
             ACTION_BENCHMARK -> {
-                val wav = intent.getStringExtra("wav_path") ?: "/storage/emulated/0/Documents/OrbVoice/2026-11-24_22-02-52.wav"
+                val wav = intent.getStringExtra("wav_path") ?: "/storage/emulated/0/Documents/Scribe/2026-11-24_22-02-52.wav"
                 Thread { LocalAsrEngine.runBenchmarkSuite(applicationContext, wav) }.start()
             }
         }
@@ -359,7 +359,7 @@ class VoiceRecorderService : Service() {
         )
         MonolithIslandBridge.publish(this, _state.value, 0f)
 
-        workerThread = Thread({ captureAndStreamLoop(folder) }, "orb-voice-capture").apply { start() }
+        workerThread = Thread({ captureAndStreamLoop(folder) }, "scribe-capture").apply { start() }
     }
 
     private fun stopCapture() {
@@ -393,7 +393,7 @@ class VoiceRecorderService : Service() {
                     }
                 }
             }
-        }, "orb-voice-asr-pipe").apply { isDaemon = true; start() }
+        }, "scribe-asr-pipe").apply { isDaemon = true; start() }
     }
 
     private fun startOnDeviceSpeechRecognizer() {
@@ -437,7 +437,7 @@ class VoiceRecorderService : Service() {
                         }
                     }
                     override fun onError(error: Int) {
-                        Log.d("OrbVoice", "SpeechRecognizer error=$error, restarting pipe")
+                        Log.d("Scribe", "SpeechRecognizer error=$error, restarting pipe")
                         if (recording.get()) {
                             mainHandler.postDelayed({ restartRecognizerIntent() }, 350)
                         }
@@ -446,7 +446,7 @@ class VoiceRecorderService : Service() {
                 })
                 restartRecognizerIntent()
             } catch (e: Exception) {
-                Log.w("OrbVoice", "SpeechRecognizer init failed: ${e.message}")
+                Log.w("Scribe", "SpeechRecognizer init failed: ${e.message}")
             }
         }
     }
@@ -566,7 +566,7 @@ class VoiceRecorderService : Service() {
             }
             speechRecognizer?.startListening(intent)
         } catch (e: Exception) {
-            Log.w("OrbVoice", "restartRecognizerIntent failed: ${e.message}")
+            Log.w("Scribe", "restartRecognizerIntent failed: ${e.message}")
         }
     }
 
@@ -584,7 +584,7 @@ class VoiceRecorderService : Service() {
 
     private fun captureAndStreamLoop(folder: String) {
         activeAppContext = applicationContext
-        val prefs = getSharedPreferences("orb_voice_prefs", Context.MODE_PRIVATE)
+        val prefs = getSharedPreferences(VoiceNoteStore.PREFS_NAME, Context.MODE_PRIVATE)
         val sparkAsrUrl = prefs.getString("spark_asr_url", NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL)
             ?: NpuTranscriptionEngine.DEFAULT_SPARK_ASR_URL
 
@@ -1326,7 +1326,7 @@ class VoiceRecorderService : Service() {
         )
         _state.value = savingState
         MonolithIslandBridge.publish(this, savingState, 0f)
-        updateNotification("Scribe: saving note to Documents/OrbVoice…")
+        updateNotification("Scribe: saving note to Documents/Scribe…")
 
         try {
             val dir = VoiceNoteStore.notesDir(this)
@@ -1386,7 +1386,6 @@ class VoiceRecorderService : Service() {
 
             // 2. Persist .md + .json IMMEDIATELY so stopping ALWAYS guarantees the note is saved!
             var note = VoiceNote(
-                hindsightDocId = NoteFolders.document(folder, noteId),
                 id = noteId,
                 title = "Scribe Note · $titleTime",
                 createdAtMs = startTimeMs,
@@ -1397,18 +1396,19 @@ class VoiceRecorderService : Service() {
                 engineUsed = resolvedEngineLabel,
                 speakerCount = resolvedSpeakerCount,
                 syncedToSpark = false,
+                hindsightDocId = NoteFolders.document(folder, noteId),
                 segments = resolvedSegments
             )
-            VoiceNoteStore.saveNote(this, note)
+            VoiceNoteStore.create(this, note)
 
             // 3. Best-effort compress WAV -> MP3 only if we fell back to WAV above
             if (audioFile == wavFile) {
                 val mp3File = File(dir, "$noteId.mp3")
                 if (encodeMp3ViaFfmpeg(wavFile, mp3File)) {
-                    wavFile.delete()
-                    audioFile = mp3File
-                    note = note.copy(audioPath = mp3File.absolutePath)
-                    VoiceNoteStore.saveNote(this, note)
+                    VoiceNoteStore.saveEdit(this, note, note.copy(audioPath = mp3File.absolutePath))?.let {
+                        note = it
+                        wavFile.delete()
+                    }
                 }
             }
 
@@ -1418,40 +1418,19 @@ class VoiceRecorderService : Service() {
                 _state.value = _state.value.copy(statusMessage = "Polishing transcript (${orbCfg.fastModel})…")
                 val polished = OrbRouterClient.polishFullNote(orbCfg, note)
                 if (polished != null) {
-                    note = note.copy(
+                    val updated = note.copy(
                         title = polished.title,
                         summary = polished.summary,
                         segments = polished.segments,
                         engineUsed = "${note.engineUsed} · ${orbCfg.fastModel}"
                     )
-                    VoiceNoteStore.saveNote(this, note)
+                    note = VoiceNoteStore.saveEdit(this, note, updated) ?: note
                 }
             }
 
             // 5. Auto-sync finished voice note to Hindsight once (after final polish/title)
             if (elCfg.hindsightToken.isNotBlank()) {
-                val mdFile = File(note.markdownPath)
-                if (mdFile.isFile) {
-                    val mdBody = mdFile.readText()
-                    val syncRes = kotlinx.coroutines.runBlocking {
-                        HindsightSyncClient.syncNote(
-                            noteId = note.id,
-                            title = note.title,
-                            markdown = mdBody,
-                            isVoice = true,
-                            apiToken = elCfg.hindsightToken,
-                            documentId = note.hindsightDocId.ifBlank { null }
-                        )
-                    }
-                    if (syncRes.ok) {
-                        note = note.copy(
-                            syncedToSpark = true,
-                            hindsightDocId = syncRes.documentId,
-                            syncedContentHash = HindsightSyncClient.sha256(mdBody)
-                        )
-                        VoiceNoteStore.saveNote(this, note)
-                    }
-                }
+                kotlinx.coroutines.runBlocking { NoteSync.push(note, elCfg.hindsightToken) }
             }
 
             _state.value = RecorderState(
@@ -1462,7 +1441,7 @@ class VoiceRecorderService : Service() {
                 lastCompletedNoteId = noteId
             )
         } catch (e: Exception) {
-            Log.e("OrbVoice", "Save error on stop", e)
+            Log.e("Scribe", "Save error on stop", e)
             _state.value = _state.value.copy(
                 isRecording = false,
                 isProcessing = false,
@@ -1603,7 +1582,7 @@ class VoiceRecorderService : Service() {
             }
             outFile.exists() && outFile.length() > 512
         } catch (e: Exception) {
-            Log.w("OrbVoice", "Hardware M4A encode failed: ${e.message}")
+            Log.w("Scribe", "Hardware M4A encode failed: ${e.message}")
             outFile.delete()
             false
         } finally {
@@ -1688,7 +1667,7 @@ class VoiceRecorderService : Service() {
 
     private fun acquireWakeLock() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OrbVoice::ClosedRecording").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Scribe::ClosedRecording").apply {
             acquire(2 * 60 * 60 * 1000L)
         }
     }
@@ -1704,7 +1683,7 @@ class VoiceRecorderService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Orb Voice Recorder", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, "Scribe Recorder", NotificationManager.IMPORTANCE_LOW)
             )
         }
         val notif = buildNotification(text)
@@ -1732,7 +1711,7 @@ class VoiceRecorderService : Service() {
             waveformLevel = if (cur.isRecording && !cur.isPaused) currentWaveformLevel() else 0f,
         )
         return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Orb Voice")
+            .setContentTitle("Scribe")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openIntent)

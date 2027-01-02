@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import android.os.Environment
@@ -71,7 +71,7 @@ class LocalAsrEngine private constructor(
                 var text = rec.getResult(stream).text.trim()
                 stream.release()
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                Log.d("OrbVoice", "$modelLabel decoded ${samples.size / 16000f}s in ${ms}ms -> ${text.take(60)}")
+                Log.d("Scribe", "$modelLabel decoded ${samples.size / 16000f}s in ${ms}ms -> ${text.take(60)}")
 
                 // Anti-Chinese-bias guard for Qwen3-ASR: when Qwen3 drifts into CJK characters on
                 // short/noisy European speech (and user didn't select zh/ja), immediately re-decode
@@ -86,14 +86,14 @@ class LocalAsrEngine private constructor(
                     if (ctx != null) {
                         val fallback = transcribeWithParakeetFallback(ctx, normalized)
                         if (!fallback.isNullOrBlank()) {
-                            Log.i("OrbVoice", "Qwen3 CJK drift ('$text') -> Parakeet-v3 fallback: '$fallback'")
+                            Log.i("Scribe", "Qwen3 CJK drift ('$text') -> Parakeet-v3 fallback: '$fallback'")
                             text = fallback
                         }
                     }
                 }
                 TextPipeline.process(appContext, text)
             } catch (e: Throwable) {
-                Log.w("OrbVoice", "$modelLabel decode failed: ${e.message}")
+                Log.w("Scribe", "$modelLabel decode failed: ${e.message}")
                 ""
             }
         }
@@ -178,12 +178,11 @@ class LocalAsrEngine private constructor(
 
     companion object {
         private fun findModelDir(context: Context, subdir: String, requiredFiles: List<String>): File? {
+            val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
             val candidates = listOf(
                 File(VoiceNoteStore.modelsDir(context), subdir),
-                File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                    "OrbVoice/models/$subdir"
-                )
+                File(docs, "Scribe/models/$subdir"),
+                File(docs, "OrbVoice/models/$subdir")
             )
             return candidates.firstOrNull { dir ->
                 requiredFiles.all { File(dir, it).canRead() }
@@ -243,7 +242,7 @@ class LocalAsrEngine private constructor(
                     s.release()
                     out.ifBlank { null }
                 } catch (e: Throwable) {
-                    Log.w("OrbVoice", "Parakeet CJK fallback failed: ${e.message}")
+                    Log.w("Scribe", "Parakeet CJK fallback failed: ${e.message}")
                     null
                 }
             }
@@ -304,7 +303,7 @@ class LocalAsrEngine private constructor(
                     if (spIdx > 0) out = out.substring(0, spIdx).trim()
                     out.ifBlank { null }
                 } catch (e: Throwable) {
-                    Log.w("OrbVoice", "Canary offline translate ($key) failed: ${e.message}")
+                    Log.w("Scribe", "Canary offline translate ($key) failed: ${e.message}")
                     null
                 }
             }
@@ -330,12 +329,11 @@ class LocalAsrEngine private constructor(
         }
 
         private fun findSileroVad(context: Context): File? {
+            val docs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
             val candidates = listOf(
                 File(VoiceNoteStore.modelsDir(context), "silero_vad.onnx"),
-                File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
-                    "OrbVoice/models/silero_vad.onnx"
-                )
+                File(docs, "Scribe/models/silero_vad.onnx"),
+                File(docs, "OrbVoice/models/silero_vad.onnx")
             )
             return candidates.firstOrNull { it.exists() && it.canRead() && it.length() > 10_000L }
         }
@@ -347,7 +345,7 @@ class LocalAsrEngine private constructor(
                 val engine = createSpecific(context, model, languageHint)
                 if (engine != null) return engine
             }
-            Log.i("OrbVoice", "No local ASR model found; will use SODA/Spark fallback")
+            Log.i("Scribe", "No local ASR model found; will use SODA/Spark fallback")
             return null
         }
 
@@ -370,7 +368,7 @@ class LocalAsrEngine private constructor(
                 )
                 Vad(assetManager = null, config = vCfg)
             } catch (e: Throwable) {
-                Log.w("OrbVoice", "Silero VAD init failed: ${e.message}")
+                Log.w("Scribe", "Silero VAD init failed: ${e.message}")
                 null
             }
         }
@@ -381,7 +379,7 @@ class LocalAsrEngine private constructor(
                 val npu = ParakeetNpuEngine.create(context) ?: return null
                 val vad = createSileroVad(context)
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                Log.i("OrbVoice", "Parakeet-TDT-0.6B-v3 Hexagon V79 NPU ready in ${ms}ms (SileroVAD=${vad != null})")
+                Log.i("Scribe", "Parakeet-TDT-0.6B-v3 Hexagon V79 NPU ready in ${ms}ms (SileroVAD=${vad != null})")
                 return LocalAsrEngine(
                     recognizer = null,
                     vad = vad,
@@ -393,11 +391,11 @@ class LocalAsrEngine private constructor(
             }
             if (model == AsrModel.QWEN3_1_7B_LORA) {
                 if (!LocalQwen3ServerClient.isHealthy()) {
-                    Log.i("OrbVoice", "Local Qwen3-1.7B daemon not running on 127.0.0.1:8089; falling back")
+                    Log.i("Scribe", "Local Qwen3-1.7B daemon not running on 127.0.0.1:8089; falling back")
                     return null
                 }
                 val vad = createSileroVad(context)
-                Log.i("OrbVoice", "Connected to local Qwen3 1.7B daemon on 127.0.0.1:8089 (SileroVAD=${vad != null})")
+                Log.i("Scribe", "Connected to local Qwen3 1.7B daemon on 127.0.0.1:8089 (SileroVAD=${vad != null})")
                 return LocalAsrEngine(
                     recognizer = null,
                     vad = vad,
@@ -506,7 +504,7 @@ class LocalAsrEngine private constructor(
                 val vad = createSileroVad(context)
 
                 val ms = (System.nanoTime() - t0) / 1_000_000L
-                Log.i("OrbVoice", "${model.label} loaded in ${ms}ms (SileroVAD=${vad != null})")
+                Log.i("Scribe", "${model.label} loaded in ${ms}ms (SileroVAD=${vad != null})")
                 LocalAsrEngine(
                     recognizer = recognizer,
                     vad = vad,
@@ -515,7 +513,7 @@ class LocalAsrEngine private constructor(
                     languageHint = languageHint
                 )
             } catch (e: Throwable) {
-                Log.w("OrbVoice", "${model.label} init failed: ${e.message}")
+                Log.w("Scribe", "${model.label} init failed: ${e.message}")
                 null
             }
         }

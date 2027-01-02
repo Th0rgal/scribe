@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 internal object NoteFolders {
     fun valid(path: String) = path.split('/').all {

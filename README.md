@@ -19,15 +19,19 @@
 
 ## Hindsight Sync
 
-Every note (unless tagged `#private` / `#nosync` or `sync: false`) is automatically content-address synced (`SHA-256`) into your **`thomas`** Hindsight bank under `document_id = "scribe/<rel_path>"` (`folder_path = "scribe"`), so all notes are backed up and queryable by your assistants without cluttering the editor with a Hindsight or Notion browser.
+Scribe syncs Markdown to Hindsight under the initial document ID `scribe/<rel_path>`. Content hashes track changes. The tags `#private`, `#nosync` and `sync: false` exclude a note from upload.
 
 ### Folders and sharing
 
 Create folders on desktop under `~/Notes`. Android shows the same hierarchy inside Scribe after sync. Open a folder before writing or recording to save there. Search covers all folders and shows the path for each match. Quick capture from outside the app still goes to the root. Android keeps its local audio and metadata files in their existing storage location.
 
-Desktop publishes empty folder paths in a separate `scribe-folders-v1` document. Android caches those paths for offline use. Hidden folders, private notes and audio files stay local. Sync does not propagate deletions or remove old paths after a rename.
+When a synced note moves in the desktop app it keeps its document ID. Desktop publishes the new paths in `scribe-moves-v1` and empty folders in `scribe-folders-v1`. Android caches both for offline use. The original audio stays on its device.
 
-For a small library, try `Ideas/` for drafts and voice notes, one `Todo.md` checklist, and `Docs/` for reference notes, diagrams and equations. These are suggestions. Scribe does not reorganize existing files.
+Deleting a folder on desktop removes it locally and records the deletion in the Scribe state database. Subsequent pulls skip the removed paths, including after restart. Remote copies and phone recordings remain available. Keep the state database with the vault when backing up.
+
+### Todo history
+
+Keep the active checklist at the root as `Todo.md`. On the first change after a day boundary, desktop saves the previous checklist under `Docs/Todo History/YYYY-MM-DD.md`, using the previous file’s local modification date. This includes changes pulled from the phone. Multiple edits on one day produce one historical version. Days without edits have no entry. Existing snapshots are never overwritten by the archiver.
 
 Share sends the open note as Markdown text through the system share sheet. Desktop copies the Markdown to the clipboard when the share sheet is unavailable. The recipient gets a snapshot without access to the rest of the library.
 

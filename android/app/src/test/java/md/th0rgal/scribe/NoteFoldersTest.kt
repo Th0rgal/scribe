@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import org.junit.Assert.*
 import org.junit.Test
@@ -19,5 +19,15 @@ class NoteFoldersTest {
         listOf(".hidden", "../x", "/tmp", "a//b", "a/.cache", "a.tmp").forEach {
             assertFalse(NoteFolders.valid(it))
         }
+    }
+
+    @Test fun moveKeepsSyncIdentity() {
+        val note = VoiceNote("id", "Todo", 0, 0, "", "", "", "text", 0,
+            hindsightDocId = "scribe/Notes/id.md")
+        assertEquals("Notes", note.folder)
+        assertEquals("", note.copy(displayPath = "Todo.md").folder)
+        val moved = note.copy(displayPath = "Ideas/Drafts/id.md")
+        assertEquals("Ideas/Drafts", moved.folder)
+        assertEquals(note.hindsightDocId, moved.hindsightDocId)
     }
 }

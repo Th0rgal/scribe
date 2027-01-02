@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -49,6 +51,7 @@ class HindsightNoteSyncer:
         self.folder_prefix = (folder_prefix or os.environ.get("SCRIBE_HINDSIGHT_FOLDER") or "scribe").strip().strip("/")
         self.tree_revision = 0
         self._folder_snapshot = None
+        self._move_snapshot = None
         self._sync_lock = threading.Lock()
         self.last_sync_status: dict[str, Any] = {}
 
@@ -94,7 +97,7 @@ class HindsightNoteSyncer:
                     return json.loads(payload)
         return {"raw": text}
 
-    def sync_note(self, rel_path: str, title: str, markdown: str, is_voice: bool = False) -> dict[str, Any]:
+    def sync_note(self, rel_path: str, title: str, markdown: str, is_voice: bool = False, *, document_id: Optional[str] = None) -> dict[str, Any]:
         if not markdown.strip():
             return {"status": "skipped", "reason": "empty"}
         if self.is_private(markdown):
@@ -104,7 +107,39 @@ class HindsightNoteSyncer:
         if not token:
             return {"status": "unconfigured", "reason": "missing HINDSIGHT_API_KEY"}
 
-        return self._retain(token, self.document_id_for(rel_path), rel_path, title, markdown, is_voice)
+        return self._retain(token, document_id or self.document_id_for(rel_path), rel_path, title, markdown, is_voice)
+
+    def push_saved(self, store: Any, rel: str, markdown: str) -> bool:
+        with store.mutation_lock:
+            try:
+                current = store.read_note(rel)
+            except FileNotFoundError:
+                return False
+            if current["markdown"] != markdown or current["synced"]:
+                return False
+            doc_id = store.document_for(rel) or self.document_id_for(rel)
+            if store.retired(doc_id) or store.path_for(doc_id, rel) != rel:
+                # The user reused an old filename. Never overwrite the moved document.
+                doc_id = self.document_id_for(f"{uuid.uuid4().hex}.md")
+        res = self.sync_note(rel, current["title"], markdown, current["is_voice"], document_id=doc_id)
+        if res.get("status") != "synced":
+            return False
+        with store.mutation_lock:
+            target = store.path_for(doc_id, rel)
+            if store.removed(target) or store.retired(doc_id):
+                return False
+            store.mark_synced(target, res["content_hash"], doc_id, res["synced_at"])
+        return True
+
+    def publish_moves(self, store: Any) -> None:
+        moves = store.moved_documents(self.folder_prefix)
+        snapshot = json.dumps(moves, sort_keys=True, ensure_ascii=False)
+        if snapshot == self._move_snapshot or (not moves and self._move_snapshot is None):
+            return
+        token = resolve_hindsight_token()
+        if token and not self.is_private(snapshot):
+            self._retain(token, f"{self.folder_prefix}-moves-v1", "", "Scribe paths", snapshot, False)
+            self._move_snapshot = snapshot
 
     def publish_empty_folders(self, root: Path) -> None:
         # Nonempty note folders travel with document IDs. Never publish private note names.
@@ -240,28 +275,39 @@ class HindsightNoteSyncer:
         pulled = 0
         now_iso = datetime.now(timezone.utc).isoformat()
         for item in self.list_remote_notes():
-            rel = item["rel_path"]
             doc_id = item["document_id"]
+            rel = store.path_for(doc_id, item["rel_path"])
+            if store.retired(doc_id) or store.document_for(rel) not in (None, doc_id):
+                continue
+            if store.removed(rel):
+                continue
             remote_md = self.fetch_remote_markdown(doc_id)
             if not remote_md or not remote_md.strip():
                 continue
-            remote_hash = self.content_hash(remote_md)
-            try:
-                local = store.read_note(rel)
-                local_hash = self.content_hash(local["markdown"])
-                if local_hash == remote_hash:
+            # A phone deletion marker must never overwrite local Markdown.
+            if re.fullmatch(r"<!-- scribe-deleted-v1:[0-9a-f]{64} -->", remote_md.strip()):
+                continue
+            # A folder can be deleted while the network request is outstanding.
+            with store.mutation_lock:
+                if store.removed(rel) or store.retired(doc_id) or store.path_for(doc_id, rel) != rel:
+                    continue
+                remote_hash = self.content_hash(remote_md)
+                try:
+                    local = store.read_note(rel)
+                    local_hash = self.content_hash(local["markdown"])
+                    if local_hash == remote_hash:
+                        if not local["synced"]:
+                            store.mark_synced(rel, remote_hash, doc_id, now_iso)
+                        continue
+                    # If local has unsynced edits, keep local until pushed
                     if not local["synced"]:
-                        store.mark_synced(rel, remote_hash, doc_id, now_iso)
-                    continue
-                # If local has unsynced edits, keep local until pushed
-                if not local["synced"]:
-                    continue
-            except FileNotFoundError:
-                pass
-            store.write_note(rel, remote_md)
-            store.mark_synced(rel, remote_hash, doc_id, now_iso)
-            self.tree_revision += 1
-            pulled += 1
+                        continue
+                except FileNotFoundError:
+                    pass
+                store.write_note(rel, remote_md)
+                store.mark_synced(rel, remote_hash, doc_id, now_iso)
+                self.tree_revision += 1
+                pulled += 1
         return {"pulled": pulled, "bank": self.bank_id, "folder": self.folder_prefix, "status": "ok"}
 
     def sync_all(self, store: Any) -> dict[str, Any]:
@@ -281,6 +327,7 @@ class HindsightNoteSyncer:
             pushed = 0
             errors = 0
             try:
+                self.publish_moves(store)
                 self.publish_empty_folders(store.notes_dir)
             except Exception as exc:
                 errors += 1
@@ -289,9 +336,7 @@ class HindsightNoteSyncer:
                 if not meta["synced"]:
                     try:
                         note = store.read_note(meta["rel_path"])
-                        res = self.sync_note(note["rel_path"], note["title"], note["markdown"], note["is_voice"])
-                        if res.get("status") == "synced":
-                            store.mark_synced(note["rel_path"], res["content_hash"], res["document_id"], res["synced_at"])
+                        if self.push_saved(store, note["rel_path"], note["markdown"]):
                             pushed += 1
                     except Exception as exc:
                         errors += 1

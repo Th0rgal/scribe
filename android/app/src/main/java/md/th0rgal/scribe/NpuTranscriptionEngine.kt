@@ -1,4 +1,4 @@
-package md.th0rgal.orbvoice
+package md.th0rgal.scribe
 
 import android.content.Context
 import org.json.JSONObject
@@ -110,7 +110,7 @@ object NpuTranscriptionEngine {
             val audioFile = File(note.audioPath)
             if (!audioFile.exists()) return Result.failure(IllegalStateException("Audio file missing"))
 
-            val boundary = "----OrbVoice${System.currentTimeMillis()}"
+            val boundary = "----Scribe${System.currentTimeMillis()}"
             val conn = (URL(sparkMemoryUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 5000
@@ -127,7 +127,7 @@ object NpuTranscriptionEngine {
                     out.writeBytes("\r\n")
                 }
 
-                writeField("source", "orb-voice-razr")
+                writeField("source", "scribe-razr")
                 writeField("note_id", note.id)
                 writeField("speaker_count", note.speakerCount.toString())
                 writeField("transcript_markdown", VoiceNoteStore.renderMarkdown(note))
@@ -170,7 +170,7 @@ object NpuTranscriptionEngine {
 
     private fun callOpenAiCompatibleAsr(urlStr: String, wavBytes: ByteArray, fileName: String): String? {
         return try {
-            val boundary = "----OrbVoiceAsr${System.currentTimeMillis()}"
+            val boundary = "----ScribeAsr${System.currentTimeMillis()}"
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 4000
